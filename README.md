@@ -60,3 +60,7 @@ Replace the build command with your project's own. See the [host/client example]
 - `check` resolves the selected plan without checking file availability or printing argument values. Build tools and the game can still print sensitive output. Keep personal settings out of shared repositories.
 
 Run the tests with `python3 -m unittest -v`. They use temporary projects and stand-in engines.
+
+## License
+
+[MIT License](LICENSE) · Copyright (c) 2026 masuexe
