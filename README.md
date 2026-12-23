@@ -1,6 +1,6 @@
 # zrun
 
-Build a Zandronum mod and launch it from the same terminal command in any editor. On WSL you can keep your compiler and sources in Linux and run the Windows engine. Existing packages work without a project.
+Build a Zandronum mod and launch it from the same terminal command in any editor. On WSL you can keep your compiler and sources in Linux and run the Windows engine. Existing packages work without a project. Every launch appends `+set fullscreen 0` to keep the game in a window without selecting a new display resolution.
 
 ## Install
 
@@ -56,7 +56,7 @@ Replace the build command with your project's own. See the [host/client example]
 - Use strict JSON. Each build step is an argument array, run directly at the project root. A failed step or missing or empty output blocks launch. Your build handles freshness. Close any game using the package before rebuilding.
 - The engine receives `preArgs`, then `-file` and the absolute build output, then `postArgs`. An explicit `args` array replaces that sequence. The output is still required. Use absolute resource paths or `${projectRoot}`. Other variables are `${workspaceFolder}`, `${buildOutput}`, `${python}` and `${launcherRoot}`.
 - Named configurations inherit project fields. The active platform object (`linux`, `windows` or `macos`) overrides fields last. WSL selects `linux`. For Windows engines under WSL, use Linux paths for build steps and output. zrun translates absolute engine arguments with `wslpath` and launches from the executable directory.
-- A compound names two distinct configurations with identical build steps and output. The host starts first. The client starts after two seconds (adjust with `--delay 5`). The timer does not probe server readiness. Both processes must stay in the foreground. When one ends, zrun stops the other. Ctrl+C interrupts the session.
+- A compound names two distinct configurations with identical build steps and output. The host starts first. The client starts after two seconds (adjust with `--delay 5`). The timer does not probe server readiness. Both processes must stay in the foreground. When one ends, zrun stops the other. Ctrl+C interrupts the session. For Windows executables launched from WSL, zrun adds a unique trailing switch and uses Windows PowerShell and CIM to stop the matching game on cancellation. Keep `powershell.exe` on the WSL PATH.
 - `check` resolves the selected plan without checking file availability or printing argument values. Build tools and the game can still print sensitive output. Keep personal settings out of shared repositories.
 
 Run the tests with `python3 -m unittest -v`. They use temporary projects and stand-in engines.

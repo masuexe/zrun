@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 
 LAUNCHER = Path(__file__).resolve().parent
 MARKERS = ('zandronum.json', '.vscode/zandronum.json', 'cbins_config.json')
@@ -104,6 +105,7 @@ class Launch:
     program: str
     args: list[str]
     cwd: Path
+    windows_tag: str = ""
 
 
 def wslpath(flag, path):
@@ -116,6 +118,8 @@ def wslpath(flag, path):
 def engine(root, name, program, args):
     if not program:
         raise ValueError(f'{name} needs a program.')
+    # Override the archived video setting before the first frame.
+    args = [*args, '+set', 'fullscreen', '0']
     linux = sys.platform.startswith('linux')
     if linux and re.match(r'^[A-Za-z]:[\\/]', program):
         program = wslpath('-u', program)
@@ -125,7 +129,7 @@ def engine(root, name, program, args):
         program = shutil.which(program) or program
     if linux and program.lower().endswith('.exe'):
         args = [wslpath('-w', arg) if arg.startswith('/') else arg for arg in args]
-        return Launch(name, program, args, Path(program).parent)
+        return Launch(name, program, args, Path(program).parent, '-zrun-' + uuid.uuid4().hex)
     return Launch(name, program, args, root)
 
 
@@ -151,6 +155,32 @@ def plan(root, profile, build_only):
                 '-file', output, *argv(profile.get('postArgs', []), variables, 'postArgs')]
     program = expand(profile.get('program', ''), variables)
     return Path(output), commands, engine(root, profile['name'], program, args)
+
+
+def stop_windows(tag):
+    # Killing the Linux interop process alone can leave a Windows GUI running.
+    # Only the random trailing switch is interpolated, never project arguments.
+    if not re.fullmatch(r'-zrun-[0-9a-f]{32}', tag):
+        raise ValueError('Invalid session marker.')
+    script = f"""
+    $ErrorActionPreference = 'Stop'
+    $matchesForSession = @(Get-CimInstance Win32_Process | Where-Object {{
+        $_.CommandLine -and $_.CommandLine.TrimEnd().EndsWith(' {tag}')
+    }})
+    if ($matchesForSession.Count -gt 1) {{ throw 'Ambiguous session marker' }}
+    foreach ($entry in $matchesForSession) {{
+        $child = Get-Process -Id $entry.ProcessId -ErrorAction SilentlyContinue
+        if ($child -and $child.StartTime -le $entry.CreationDate.AddMilliseconds(1)) {{
+            $child.Kill()
+            $child.WaitForExit()
+        }}
+    }}
+    """
+    try:
+        subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
+                       timeout=10, check=True)
+    except (OSError, subprocess.SubprocessError):
+        print('zrun: Windows cleanup failed. Check the game window.', file=sys.stderr)
 
 
 def launch(jobs, delay):
@@ -186,7 +216,10 @@ def launch(jobs, delay):
             print(f'Starting {job.name}', flush=True)
             deferred = True
             if not stopped:
-                processes.append(subprocess.Popen([job.program, *job.args], cwd=job.cwd))
+                command = [job.program, *job.args]
+                if job.windows_tag:
+                    command.append(job.windows_tag)
+                processes.append(subprocess.Popen(command, cwd=job.cwd))
             deferred = False
             if stopped:
                 return stopped
@@ -201,6 +234,9 @@ def launch(jobs, delay):
     finally:
         deferred = True
         try:
+            for job, process in zip(jobs, processes):
+                if job.windows_tag and (stopped or process.poll() is None):
+                    stop_windows(job.windows_tag)
             for process in reversed(processes):
                 if process.poll() is None:
                     process.terminate()

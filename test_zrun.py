@@ -174,7 +174,8 @@ class Tests(unittest.TestCase):
         with patch.object(sys, 'platform', 'linux'), patch('shutil.which', return_value=None):
             out, _, job = zrun.plan(self.root, dict(self.data, name='sample'), False)
         self.assertEqual(job.program, 'engine')
-        self.assertEqual(job.args, ['-file', 'base.pk3', '-file', str(out), '-file', 'addon.pk3'])
+        self.assertEqual(job.args, ['-file', 'base.pk3', '-file', str(out), '-file', 'addon.pk3',
+                                    '+set', 'fullscreen', '0'])
 
     @unittest.skipIf(sys.platform == 'win32', 'POSIX path semantics')
     def test_wsl_paths(self):
@@ -184,7 +185,9 @@ class Tests(unittest.TestCase):
                               ['-file', '/mnt/c/my mod.pk3', '+map', 'MAP01'])
         self.assertEqual(convert.call_count, 2)
         self.assertEqual(job.cwd, Path('/mnt/c/App Folder'))
-        self.assertEqual(job.args, ['-file', r'C:\my mod.pk3', '+map', 'MAP01'])
+        self.assertEqual(job.args, ['-file', r'C:\my mod.pk3', '+map', 'MAP01',
+                                    '+set', 'fullscreen', '0'])
+        self.assertRegex(job.windows_tag, r'^-zrun-[a-f0-9]{32}$')
 
     def test_play_without_project(self):
         self.output.touch()
@@ -192,7 +195,23 @@ class Tests(unittest.TestCase):
             zrun.play(['--engine', 'game', '--iwad', __file__, str(self.output), '--map', 'MAP01'])
         job = run.call_args.args[0][0]
         self.assertEqual(job.args, ['-iwad', str(Path(__file__).resolve()), '-file',
-                                    str(self.output), '+map', 'MAP01'])
+                                    str(self.output), '+map', 'MAP01', '+set', 'fullscreen', '0'])
+
+    def test_windowed_custom_args(self):
+        self.data['args'] = ['+set', 'fullscreen', '1']
+        self.write()
+        profiles, _, key = zrun.read_config(self.root / 'zandronum.json')
+        _, _, job = zrun.plan(self.root, profiles[key], False)
+        self.assertEqual(job.args[-3:], ['+set', 'fullscreen', '0'])
+
+    def test_cleanup_never_uses_project_arguments(self):
+        with patch('subprocess.run') as run:
+            with self.assertRaises(ValueError):
+                zrun.stop_windows('untrusted')
+            run.assert_not_called()
+            marker = '-zrun-' + 'f' * 32
+            zrun.stop_windows(marker)
+            self.assertIn(marker, run.call_args.args[0][-1])
 
     def test_bad_config(self):
         for value in ([], {'build': ['oops']}, {'configurations': [{}]},
