@@ -1,0 +1,20 @@
+{
+  "program": "zandronum",
+  "linux": { "program": "/mnt/c/Games/Zandronum/zandronum.exe" },
+  "windows": { "program": "C:/Games/Zandronum/zandronum.exe" },
+  "build": [["cbins", "build"]],
+  "buildOutput": "dist/example-v0a.pk3",
+  "preArgs": ["-iwad", "${projectRoot}/wads/doom2.wad"],
+  "defaultConfiguration": "Solo",
+  "configurations": [
+    { "name": "Solo", "postArgs": ["+map", "MAP01"] },
+    {
+      "name": "Host",
+      "postArgs": ["-host", "-private", "-nobroadcast", "-port", "10666", "+map", "MAP01"]
+    },
+    { "name": "Client", "postArgs": ["-connect", "127.0.0.1:10666"] }
+  ],
+  "compounds": [
+    { "name": "Local test", "configurations": ["Host", "Client"] }
+  ]
+}

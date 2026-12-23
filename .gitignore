@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+*.log
+*.ini
+*.pk3
+*.wad
+.vscode/
+.zed/
+/zandronum.json

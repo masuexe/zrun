@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zrun-zandronum"
+version = "0.1.0"
+description = "Build and launch Zandronum mods from a terminal or editor, including Windows engines from WSL."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+zrun = "zrun:main"
+
+[tool.setuptools]
+py-modules = ["zrun"]
