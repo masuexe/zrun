@@ -1,6 +1,9 @@
 """CLI integration tests with temporary projects and stand-in engines."""
 import json
 from pathlib import Path
+import os
+import signal
+import time
 import subprocess
 import sys
 import tempfile
@@ -127,6 +130,42 @@ class Tests(unittest.TestCase):
         self.write()
         self.cli('Local test', success=False)
         self.assertFalse(self.output.exists())
+
+    def test_platform_inheritance(self):
+        self.data.update(linux={'program': 'from-project', 'preArgs': ['base']},
+                         configurations=[dict(name='solo', linux={'preArgs': ['local']})])
+        entries, _, _ = zrun.read_config(self.write())
+        self.assertEqual(entries['solo']['linux'], dict(program='from-project', preArgs=['local']))
+
+    @unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'POSIX editor stop signals')
+    def test_editor_stop_reaps_pair(self):
+        self.pair()
+        for job in self.data['configurations']:
+            job['args'] = ['-c', 'import os, signal, time, pathlib; '
+                           'signal.signal(signal.SIGTERM, lambda *_: time.sleep(0.2) or exit(0)); '
+                           f'pathlib.Path("{job["name"]}").write_text(str(os.getpid())); '
+                           'time.sleep(10)']
+        self.write()
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig):
+                markers = [self.root / name for name in ('Host', 'Join')]
+                for marker in markers:
+                    marker.unlink(missing_ok=True)
+                with subprocess.Popen([sys.executable, zrun.__file__, 'Local test', '--delay', '0.1'],
+                                      cwd=self.root, stdout=subprocess.DEVNULL) as proc:
+                    for _ in range(100):
+                        if all(m.exists() and m.stat().st_size for m in markers):
+                            break
+                        time.sleep(0.03)
+                    proc.send_signal(sig)
+                    time.sleep(0.05)
+                    if proc.poll() is None:
+                        proc.send_signal(signal.SIGINT)
+                    self.assertEqual(proc.wait(timeout=5), 128 + sig)
+                    for marker in markers:
+                        pid = int(marker.read_text())
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(pid, 0)
 
     def test_platform_and_order(self):
         self.data.pop('args')

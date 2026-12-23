@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -49,7 +50,16 @@ def read_config(path):
         if not isinstance(name, str) or not name.strip() or name in names:
             raise ValueError('Profiles and compounds must have unique, nonempty names.')
         names.add(name)
-    entries = {p['name']: {**config, **p} for p in profiles}
+    entries = {}
+    for profile in profiles:
+        entry = {**config, **profile}
+        for platform in ('linux', 'windows', 'macos'):
+            base = config.get(platform, {})
+            local = profile.get(platform, {})
+            if not isinstance(base, dict) or not isinstance(local, dict):
+                raise ValueError(f'{platform} must be an object.')
+            entry[platform] = {**base, **local}
+        entries[profile['name']] = entry
     pairs = {}
     for group in groups:
         members = group.get('configurations')
@@ -121,10 +131,7 @@ def engine(root, name, program, args):
 
 def plan(root, profile, build_only):
     platform = {'win32': 'windows', 'darwin': 'macos'}.get(sys.platform, 'linux')
-    override = profile.get(platform, {})
-    if not isinstance(override, dict):
-        raise ValueError(f'{platform} must be an object.')
-    profile = {**profile, **override}
+    profile = {**profile, **profile.get(platform, {})}
     variables = {'workspaceFolder': str(root), 'projectRoot': str(root),
                  'launcherRoot': str(LAUNCHER), 'python': sys.executable}
     output = project_path(expand(profile.get('buildOutput', 'out/build.pk3'), variables), root)
@@ -148,7 +155,26 @@ def plan(root, profile, build_only):
 
 def launch(jobs, delay):
     processes = []
+    # Defer cancellation during Popen until the child is registered. During
+    # cleanup subsequent stop requests must not interrupt reaping either child.
+    stopped = 0
+    deferred = True
+
+    def request_stop(signum, frame):
+        nonlocal stopped
+        if not stopped:
+            stopped = 128 + signum
+            if not deferred:
+                raise SystemExit(stopped)
+
+    signals = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, 'SIGHUP'):
+        signals.append(signal.SIGHUP)
+    previous = {}
     try:
+        for sig in signals:
+            previous[sig] = signal.signal(sig, request_stop)
+        deferred = False
         for job in jobs:
             if processes:
                 try:
@@ -158,7 +184,12 @@ def launch(jobs, delay):
                 else:
                     raise ValueError(f'Host exited before client startup (status {code}).')
             print(f'Starting {job.name}', flush=True)
-            processes.append(subprocess.Popen([job.program, *job.args], cwd=job.cwd))
+            deferred = True
+            if not stopped:
+                processes.append(subprocess.Popen([job.program, *job.args], cwd=job.cwd))
+            deferred = False
+            if stopped:
+                return stopped
         if len(processes) == 1:
             return processes[0].wait()
         host, client = processes
@@ -168,14 +199,20 @@ def launch(jobs, delay):
             time.sleep(0.1)
         return client.returncode
     finally:
-        for process in reversed(processes):
-            if process.poll() is None:
-                process.terminate()
+        deferred = True
+        try:
+            for process in reversed(processes):
+                if process.poll() is None:
+                    process.terminate()
+            for process in processes:
                 try:
                     process.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
 
 def play(args):
