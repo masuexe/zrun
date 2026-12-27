@@ -242,7 +242,7 @@ def stop_windows(tag):
     foreach ($entry in $matchesForSession) {{
         $child = Get-Process -Id $entry.ProcessId -ErrorAction SilentlyContinue
         if ($child -and $child.StartTime -le $entry.CreationDate.AddMilliseconds(1)) {{
-            $child.Kill()
+            try {{ $child.Kill() }} catch {{ if (!$child.HasExited) {{ throw }} }}
             $child.WaitForExit()
         }}
     }}
@@ -538,19 +538,34 @@ def locked(path):
             yield True
 
 
+def state_io(operation, *args, **kwargs):
+    # A native Windows reader can briefly prevent an atomic replacement.
+    for attempt in range(21):
+        try:
+            return operation(*args, **kwargs)
+        except PermissionError:
+            if attempt == 20:
+                raise
+            time.sleep(0.025)
+
+
+def read_state(path):
+    return json.loads(state_io(path.read_text, encoding='utf-8'))
+
+
 def save_state(path, data):
     temp = path.with_suffix('.tmp')
     temp.write_text(json.dumps(data), encoding='utf-8')
-    temp.replace(path)
+    state_io(temp.replace, path)
 
 
 def instance_state(folder):
-    state = json.loads((folder / 'state.json').read_text(encoding='utf-8'))
+    state = read_state(folder / 'state.json')
     if state['state'] in ACTIVE:
         with locked(folder / 'owner') as free:
             if free:
                 # The supervisor may just have written its final state and exited.
-                state = json.loads((folder / 'state.json').read_text(encoding='utf-8'))
+                state = read_state(folder / 'state.json')
                 if state['state'] in ACTIVE:
                     state['state'] = 'lost'
     return state
@@ -563,7 +578,7 @@ def terminate_game(child, tag):
         # Wait for the Windows process to exit through WSL interop. Killing
         # only the Linux proxy would leave a window with no owner.
         if not stop_windows(tag):
-            return False
+            return child.poll() is not None
         try:
             child.wait(timeout=3)
         except subprocess.TimeoutExpired:
@@ -586,7 +601,7 @@ def supervise():
     with locked(folder / 'owner') as owner:
         if not owner:
             return 1
-        state = json.loads(path.read_text(encoding='utf-8'))
+        state = read_state(path)
         tag = packet['tag']
         command = packet['command']
         if tag or os.name == 'nt':
@@ -599,8 +614,12 @@ def supervise():
             if (folder / 'stop').exists():
                 state.update(state='stopped')
                 return 0
-            child = subprocess.Popen(command, cwd=packet['cwd'], stdin=subprocess.DEVNULL,
-                                     stdout=sys.stdout, stderr=sys.stderr)
+            try:
+                child = subprocess.Popen(command, cwd=packet['cwd'], stdin=subprocess.DEVNULL,
+                                         stdout=sys.stdout, stderr=sys.stderr)
+            except (OSError, ValueError) as exc:
+                state.update(state='failed', launch_error=getattr(exc, 'strerror', None) or 'Invalid launch')
+                return 1
             state.update(state='running', pid=child.pid)
             save_state(path, state)
             while child.poll() is None:
@@ -615,10 +634,11 @@ def supervise():
                     state.update(state='running', stop_failed=True)
                     save_state(path, state)
                 time.sleep(0.1)
+            state.pop('stop_failed', None)
             state.update(state='exited' if child.returncode == 0 else 'failed',
                          child_exit_code=child.returncode)
-        except (OSError, ValueError) as exc:
-            state.update(state='failed', launch_error=getattr(exc, 'strerror', None) or 'Invalid launch')
+        except OSError:
+            state.update(state='failed', supervisor_error='Cannot update instance state.')
         finally:
             if child is not None and child.poll() is None:
                 if not terminate_game(child, tag):
@@ -669,7 +689,7 @@ def start_instance(base, job, report):
             worker.stdin.write(json.dumps(packet).encode('ascii'))
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            state = json.loads((folder / 'state.json').read_text(encoding='utf-8'))
+            state = read_state(folder / 'state.json')
             if state['state'] != 'starting':
                 break
             if worker.poll() is not None:
@@ -685,6 +705,8 @@ def start_instance(base, job, report):
         (folder / 'stop').touch()
         raise
     report.data.update(state)
+    if 'supervisor_error' in state:
+        raise Problem(6, 'SUPERVISOR_FAILED', state['supervisor_error'])
     if state['state'] != 'running':
         raise Problem(6, 'LAUNCH_FAILED' if 'launch_error' in state else 'ENGINE_EXITED',
                       state.get('launch_error', 'Game exited during startup. Check zrun logs.'))
@@ -918,14 +940,16 @@ def diagnose(folder, wait, report):
                 pane = windows_fatal(marker.read_text(encoding='ascii'), timeout)
                 report.data['windows_pane'] = 'unavailable' if pane is None else 'fatal' if pane else 'clear'
                 if pane:
+                    scan.pending = None
                     for line in pane.splitlines():
                         scan.line(line, pane=True)
+                    scan.pending = None
                 probe_at = time.monotonic() + 3
                 state = instance_state(folder)
                 live = state['state'] in ACTIVE
                 scan.read(stream, live)
             remaining = deadline - time.monotonic()
-            if scan.errors or scan.entered or not live or remaining <= 0:
+            if scan.errors or scan.entered or not live or state['state'] == 'stopping' or remaining <= 0:
                 break
             time.sleep(min(0.25, remaining))
     ready = bool(scan.entered and state['state'] == 'running' and not scan.errors)
@@ -945,11 +969,13 @@ def diagnose(folder, wait, report):
     if state['state'] == 'lost':
         raise Problem(6, 'INSTANCE_LOST', 'Supervisor unavailable. Check the game window manually.')
     if state['state'] == 'failed':
+        if 'supervisor_error' in state:
+            raise Problem(6, 'SUPERVISOR_FAILED', state['supervisor_error'])
         if 'launch_error' in state:
             raise Problem(6, 'LAUNCH_FAILED', state['launch_error'])
         raise Problem(6, 'ENGINE_EXITED', 'Engine exited with an error.')
     if wait and not ready:
-        if not live:
+        if not live or state['state'] == 'stopping':
             raise Problem(8, 'GAME_ENDED', 'The game is no longer running.')
         raise Problem(8, 'READY_TIMEOUT', 'No confirmed map entry before the deadline.')
     return 0

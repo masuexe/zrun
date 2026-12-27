@@ -710,6 +710,39 @@ class Tests(unittest.TestCase):
             self.assertEqual(scan.errors[0]['log_line'], 5)
             self.assertEqual(scan.errors[0]['code'], 'ACS_ERROR')
 
+    def test_transient_windows_state_sharing_conflicts(self):
+        path = self.root / 'state.json'
+        with patch.object(Path, 'replace', side_effect=[PermissionError(), None]) as replace:
+            zrun.save_state(path, dict(state='running'))
+            self.assertEqual(replace.call_count, 2)
+        with patch.object(Path, 'read_text', side_effect=[PermissionError(), '{"state":"running"}']):
+            self.assertEqual(zrun.read_state(path)['state'], 'running')
+
+    def test_concurrent_windows_exit(self):
+        with patch.object(zrun, 'stop_windows', return_value=False), patch('subprocess.Popen') as child:
+            child.poll.side_effect = [None, 0]
+            self.assertTrue(zrun.terminate_game(child, '-zrun-' + 'a' * 32))
+
+    def test_stopping_after_entry_and_independent_pane(self):
+        folder = self.root
+        log = folder / 'engine.log'
+        log.write_text('MAP01 - Hangar\nAda entered the game.\n')
+        state = dict(state='stopping', profile='test')
+        with patch.object(zrun, 'instance_state', return_value=state):
+            with self.assertRaises(zrun.Problem) as error:
+                zrun.diagnose(folder, 5, zrun.Report(True))
+            self.assertEqual(error.exception.error['code'], 'GAME_ENDED')
+        (folder / 'windows.tag').touch()
+        def pane(*args):
+            with log.open('a') as stream:
+                stream.write('unrelated log output\n')
+            return 'Execution could not continue.'
+        report = zrun.Report(True)
+        state['state'] = 'running'
+        with patch.object(zrun, 'instance_state', return_value=state), patch.object(zrun, 'windows_fatal', pane):
+            self.assertEqual(zrun.diagnose(folder, 0, report), 7)
+        self.assertEqual(report.data['errors'][0]['message'], 'Execution could not continue.')
+
     def test_bad_config(self):
         for value in ([], {'build': ['oops']}, {'configurations': [{}]},
                       {'program': '${unknown}'}, {'program': 7}):
