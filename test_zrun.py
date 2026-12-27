@@ -231,6 +231,90 @@ class Tests(unittest.TestCase):
         self.write().write_text('{invalid json')
         self.assertEqual(self.result('doctor', status=3)['errors'][0]['code'], 'INVALID_CONFIG')
 
+    def test_json_help_uses_parser_rules(self):
+        self.assertIn('doctor', self.result('-hh')['help'])
+        self.assertIn('--iwad', self.result('play', '-hh')['help'])
+        self.assertEqual(self.result('-c', '-h', status=2)['errors'][0]['code'], 'INVALID_ARGUMENT')
+        self.write()
+        result = self.cli('--json', '--', '-h', success=False)
+        self.assertEqual(json.loads(result.stdout)['errors'][0]['code'], 'UNKNOWN_PROFILE')
+
+    @unittest.skipIf(sys.platform == 'win32', 'WSL paths')
+    def test_doctor_continues_after_wsl_conversion_errors(self):
+        self.pair()
+        self.data['configurations'][0].update(program=r'Z:\game.exe',
+            args=['-file', r'Z:\bad.pk3', 'relative.pk3', '/missing.pk3', '+send_password', 'private-token'])
+        self.data['configurations'][1]['args'] = ['-iwad', 'later.wad']
+        self.write()
+        failure = zrun.Problem(4, 'PATH_CONVERSION_FAILED', 'Conversion failed')
+        with patch.object(sys, 'platform', 'linux'), patch.object(zrun, 'wslpath', side_effect=failure):
+            args = ['-C', str(self.root)]
+            self.assertEqual(zrun.project([*args, 'check', 'Local test'], zrun.Report(True)), 0)
+            for target in ('Local test', '--all'):
+                report = zrun.Report(True)
+                self.assertEqual(zrun.project([*args, 'doctor', target], report), 4)
+                self.assertNotIn('private-token', json.dumps(report.data))
+                errors = report.data['errors']
+                self.assertEqual([(e['profile'], e['kind'], e['path']) for e in errors
+                                  if e['code'] == 'PATH_CONVERSION_FAILED'],
+                                 [('Host', 'engine', r'Z:\game.exe'),
+                                  ('Host', '-file', r'Z:\bad.pk3'),
+                                  ('Host', '-file', 'relative.pk3'),
+                                  ('Host', '-file', '/missing.pk3')])
+                self.assertEqual(errors[-1]['profile'], 'Join')
+                self.assertEqual(errors[-1]['kind'], '-iwad')
+                self.assertEqual(report.data['checks'][-1]['kind'], 'output')
+
+    @unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'POSIX editor stop signals')
+    def test_json_stop_during_build_reaps_child(self):
+        self.data['build'].insert(0, [sys.executable, '-c', 'import os, pathlib, time; '
+                                     'pathlib.Path("pid").write_text(str(os.getpid())); time.sleep(8)'])
+        self.write()
+        marker = self.root / 'pid'
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig):
+                marker.unlink(missing_ok=True)
+                with subprocess.Popen([sys.executable, zrun.__file__, 'build', '--json'], cwd=self.root,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                    for _ in range(100):
+                        if marker.exists() and marker.stat().st_size:
+                            break
+                        time.sleep(0.03)
+                    proc.send_signal(sig)
+                    out, err = proc.communicate(timeout=5)
+                    self.assertEqual(proc.returncode, 128 + sig, err)
+                    result = json.loads(out)
+                    self.assertEqual(result['exit_code'], 128 + sig)
+                    self.assertEqual(result['errors'][0]['code'], 'INTERRUPTED')
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(int(marker.read_text()), 0)
+                    self.assertFalse(self.output.exists())
+
+    @unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'POSIX build groups')
+    def test_build_stop_reaches_wrapped_compiler(self):
+        compiler = ('import signal, pathlib, time; '
+                    'signal.signal(signal.SIGTERM, lambda *_: pathlib.Path("stopped").touch() or exit()); '
+                    'pathlib.Path("ready").touch(); time.sleep(8)')
+        self.data['build'] = [['sh', '-c', '"$1" -c "$2"; wait', 'wrapper', sys.executable, compiler]]
+        self.write()
+        with subprocess.Popen([sys.executable, zrun.__file__, 'build', '--json'], cwd=self.root,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            for _ in range(100):
+                if (self.root / 'ready').exists():
+                    break
+                time.sleep(0.03)
+            proc.terminate()
+            out, err = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 143, err)
+            self.assertEqual(json.loads(out)['errors'][0]['code'], 'INTERRUPTED')
+            self.assertTrue((self.root / 'stopped').exists())
+
+    def test_build_start_error_keeps_step(self):
+        self.data['build'].append(['./absent-compiler'])
+        self.write()
+        error = self.result('build', status=5)['errors'][0]
+        self.assertEqual((error['code'], error['step']), ('BUILD_START_FAILED', 2))
+
     def test_json_list_check_and_selection(self):
         self.pair()
         self.data['defaultConfiguration'] = 'Local test'

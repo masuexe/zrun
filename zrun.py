@@ -4,7 +4,7 @@ import argparse
 from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import signal
@@ -49,15 +49,19 @@ class Report:
 
 
 class Parser(argparse.ArgumentParser):
+    def print_help(self, file=None):
+        if self.report.machine:
+            self.report.data.update(command='help', help=self.format_help())
+        else:
+            super().print_help(file)
+
     def error(self, message):
         raise Problem(2, 'INVALID_ARGUMENT', message)
 
 
 def parse(parser, args, report):
     parser.add_argument('--json', action='store_true', help='Write one JSON result to stdout')
-    if report.machine and ('--help' in args or '-h' in args):
-        report.data.update(command='help', help=parser.format_help())
-        return None
+    parser.report = report
     return parser.parse_args(args)
 
 
@@ -149,9 +153,10 @@ class Launch:
     name: str
     program: str
     args: list[str]
-    cwd: Path
+    cwd: Path | PureWindowsPath
     windows_tag: str = ''
     required_tools: tuple[str, ...] = ()
+    program_error: Problem | None = None
 
 
 def wslpath(flag, path):
@@ -164,25 +169,32 @@ def wslpath(flag, path):
     return result.stdout.rstrip('\r\n')
 
 
-def engine(root, name, program, args):
+def engine(root, name, program, args, *, preview=False):
     if not program:
         raise ValueError(f'{name} needs a program.')
     # Override the archived video setting before the first frame.
     args = [*args, '+set', 'fullscreen', '0']
     linux = sys.platform.startswith('linux')
-    if linux and re.match(r'^[A-Za-z]:[\\/]', program):
-        program = wslpath('-u', program)
+    if linux and (re.match(r'^[A-Za-z]:[\\/]', program) or program.startswith('\\\\')):
+        try:
+            program = wslpath('-u', program)
+        except Problem as exc:
+            if not preview:
+                raise
+            return Launch(name, program, args, PureWindowsPath(program).parent,
+                          '-zrun-' + uuid.uuid4().hex, program_error=exc)
     if '/' in program or '\\' in program:
         program = project_path(program, root)
     else:
         program = shutil.which(program) or program
     if linux and program.lower().endswith('.exe'):
-        args = [wslpath('-w', arg) if arg.startswith('/') else arg for arg in args]
+        if not preview:
+            args = [wslpath('-w', arg) if arg.startswith('/') else arg for arg in args]
         return Launch(name, program, args, Path(program).parent, '-zrun-' + uuid.uuid4().hex)
     return Launch(name, program, args, root)
 
 
-def plan(root, profile, build_only):
+def plan(root, profile, build_only, *, preview=False):
     platform = {'win32': 'windows', 'darwin': 'macos'}.get(sys.platform, 'linux')
     profile = {**profile, **profile.get(platform, {})}
     variables = {'workspaceFolder': str(root), 'projectRoot': str(root),
@@ -203,7 +215,7 @@ def plan(root, profile, build_only):
         args = [*argv(profile.get('preArgs', []), variables, 'preArgs'),
                 '-file', output, *argv(profile.get('postArgs', []), variables, 'postArgs')]
     program = expand(profile.get('program', ''), variables)
-    job = engine(root, profile['name'], program, args)
+    job = engine(root, profile['name'], program, args, preview=preview)
     job.required_tools = tuple(argv(profile.get('requiredTools', []), variables, 'requiredTools'))
     return Path(output), commands, job
 
@@ -234,8 +246,11 @@ def stop_windows(tag):
         print('zrun: Windows cleanup failed. Check the game window.', file=sys.stderr)
 
 
-def launch(jobs, delay, report):
+def launch(jobs, delay, report, *, build_step=None):
     processes = []
+    # Build scripts often start a compiler or packer. Forward cancellation
+    # to their private process group without signalling the editor.
+    build_group = build_step is not None and os.name == 'posix'
     # Defer cancellation during Popen until the child is registered. During
     # cleanup subsequent stop requests must not interrupt reaping either child.
     stopped = 0
@@ -265,15 +280,20 @@ def launch(jobs, delay, report):
                 else:
                     raise Problem(6, 'HOST_EXITED', f'Host exited before client startup (status {code}).',
                                   profile=jobs[0].name, child_exit_code=code)
-            report.info(f'Starting {job.name}')
+            if build_step is None:
+                report.info(f'Starting {job.name}')
             deferred = True
             if not stopped:
                 command = [job.program, *job.args]
                 if job.windows_tag:
                     command.append(job.windows_tag)
                 try:
-                    processes.append(subprocess.Popen(command, cwd=job.cwd, stdout=report.child_stdout))
+                    processes.append(subprocess.Popen(command, cwd=job.cwd, stdout=report.child_stdout,
+                                                      start_new_session=build_group))
                 except OSError as exc:
+                    if build_step is not None:
+                        raise Problem(5, 'BUILD_START_FAILED', f'Cannot start build step {build_step}: {exc.strerror}',
+                                      step=build_step, path=job.program) from exc
                     raise Problem(6, 'LAUNCH_FAILED', f'Cannot start {job.program}: {exc.strerror}',
                                   profile=job.name, path=job.program) from exc
             deferred = False
@@ -296,12 +316,24 @@ def launch(jobs, delay, report):
                     stop_windows(job.windows_tag)
             for process in reversed(processes):
                 if process.poll() is None:
-                    process.terminate()
+                    if build_group:
+                        try:
+                            os.killpg(process.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                    else:
+                        process.terminate()
             for process in processes:
                 try:
                     process.wait(timeout=3)
                 except subprocess.TimeoutExpired:
-                    process.kill()
+                    if build_group:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    else:
+                        process.kill()
                     process.wait()
         finally:
             for sig, handler in previous.items():
@@ -350,8 +382,11 @@ def doctor(report, root, output, commands, jobs, *, brief=False):
         before = len(errors)
         if not brief:
             report.info(f'Checking {name}')
-        check(name, 'engine', job.program, bool(executable(root, job.program)),
-              'MISSING_ENGINE', 'Check the engine path and execute permission')
+        if job.program_error:
+            check(name, 'engine', job.program, False, job.program_error.error['code'], str(job.program_error))
+        else:
+            check(name, 'engine', job.program, bool(executable(root, job.program)),
+                  'MISSING_ENGINE', 'Check the engine path and execute permission')
         if job.windows_tag:
             check(name, 'WSL cleanup', 'powershell.exe', bool(shutil.which('powershell.exe')),
                   'MISSING_TOOL', 'Add the Windows cleanup tool to PATH')
@@ -370,11 +405,19 @@ def doctor(report, root, output, commands, jobs, *, brief=False):
                 check(name, 'script', script, script.is_file(),
                       'MISSING_SCRIPT', 'Check the build script path')
         for flag, value in resources(job.args):
-            if job.windows_tag and (re.match(r'^[A-Za-z]:[\\/]', value) or value.startswith('\\\\')):
-                value = wslpath('-u', value)
-            elif job.windows_tag:
-                value = value.replace('\\', '/')
-            path = (job.cwd / value).resolve()
+            try:
+                if job.windows_tag and value.startswith('/'):
+                    # Check the conversion used at launch, then inspect the original file.
+                    wslpath('-w', value)
+                    path = Path(value)
+                elif job.windows_tag and (job.program_error or PureWindowsPath(value).is_absolute()):
+                    path = Path(wslpath('-u', str(job.cwd / value) if job.program_error else value))
+                else:
+                    path = job.cwd / (value.replace('\\', '/') if job.windows_tag else value)
+            except Problem as exc:
+                check(name, flag, value, False, exc.error['code'], str(exc))
+                continue
+            path = path.resolve()
             if flag == '-file' and path == output:
                 continue
             valid = path.is_file() or (flag == '-file' and path.is_dir())
@@ -411,8 +454,6 @@ def play(args, report=None):
     parser.add_argument('--map')
     parser.add_argument('files', nargs='+', type=Path)
     opts = parse(parser, args, report)
-    if opts is None:
-        return 0
     files = [p.expanduser().resolve() for p in [opts.iwad, *opts.files]]
     for path in files:
         if not path.is_file():
@@ -424,8 +465,8 @@ def play(args, report=None):
     return run_engine([job], 0, report)
 
 
-def select_plan(root, profiles, pairs, name, build_only):
-    plans = [plan(root, profiles[key], build_only) for key in pairs.get(name, [name])]
+def select_plan(root, profiles, pairs, name, build_only, *, preview=False):
+    plans = [plan(root, profiles[key], build_only, preview=preview) for key in pairs.get(name, [name])]
     output, commands, _ = plans[0]
     if any(p[:2] != plans[0][:2] for p in plans):
         raise Problem(3, 'COMPOUND_MISMATCH', 'Host and client must share the same build and output.')
@@ -437,11 +478,8 @@ def build(root, commands, report):
         raise Problem(3, 'NO_BUILD', 'No build steps. Use zrun run for an existing package.')
     for index, command in enumerate(commands, 1):
         report.info(f'Build {index}/{len(commands)}')
-        try:
-            code = subprocess.run(command, cwd=root, stdout=report.child_stdout).returncode
-        except OSError as exc:
-            raise Problem(5, 'BUILD_START_FAILED', f'Cannot start build step {index}: {exc.strerror}',
-                          step=index, path=command[0]) from exc
+        job = Launch(f'Build {index}', command[0], command[1:], root)
+        code = launch([job], 0, report, build_step=index)
         if code:
             raise Problem(5, 'BUILD_FAILED', f'Build step {index} failed (status {code}).',
                           step=index, child_exit_code=code)
@@ -462,8 +500,6 @@ def project(args, report):
     flags.add_argument('--build-only', action='store_true')
     flags.add_argument('--build-and-run', action='store_true')
     opts = parse(parser, args, report)
-    if opts is None:
-        return 0
     if not 0 <= opts.delay <= 300:
         parser.error('--delay must be between 0 and 300')
     action = opts.action
@@ -496,7 +532,7 @@ def project(args, report):
         builds = {}
         for key in profiles:
             try:
-                output, commands, jobs = select_plan(root, profiles, pairs, key, False)
+                output, commands, jobs = select_plan(root, profiles, pairs, key, False, preview=True)
                 builds[key] = output, commands
                 doctor(report, root, output, commands, jobs, brief=True)
             except Problem as exc:
@@ -517,7 +553,8 @@ def project(args, report):
     report.data['profile'] = name
     if name not in profiles and name not in pairs:
         raise Problem(3, 'UNKNOWN_PROFILE', f'Unknown profile {name}. See zrun list.')
-    output, commands, jobs = select_plan(root, profiles, pairs, name, action == 'build')
+    output, commands, jobs = select_plan(root, profiles, pairs, name, action == 'build',
+                                         preview=action in ('check', 'doctor'))
     report.data.update(output=str(output), build_steps=len(commands))
     report.info(f'Output: {output}')
     if action == 'doctor':
@@ -555,7 +592,7 @@ def main():
         status = 3
     except (KeyboardInterrupt, SystemExit) as exc:
         if isinstance(exc, SystemExit) and not exc.code:
-            return 0
+            return report.finish(0)
         status = exc.code if isinstance(exc, SystemExit) else 130
         report.data['errors'].append(dict(code='INTERRUPTED', message='Session interrupted.'))
     return report.finish(status)
