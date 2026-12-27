@@ -36,6 +36,8 @@ From the mod directory, set an editor task to run `zrun` after saving. Only buil
 | `zrun build` | Build and check for a nonempty output |
 | `zrun list` | Show profiles, pairs and the default (*) |
 | `zrun check "Local test"` | Preview paths and build step count without running the project |
+| `zrun start --build` | Build and start one background game |
+| `zrun diagnose --wait 180` | Check game errors and wait up to three minutes for map entry |
 | `zrun doctor` | Check dependencies of the default profile |
 | `zrun doctor "Local test"` | Check both profiles of a host/client pair |
 | `zrun doctor --all` | Check each profile once and verify that pairs share a build |
@@ -62,6 +64,56 @@ Replace the build command with your project's own. See the [host/client example]
 - A compound names two distinct configurations with identical build steps and output. The host starts first. The client starts after two seconds (adjust with `--delay 5`). The timer does not probe server readiness. Both processes must stay in the foreground. When one ends, zrun stops the other. Ctrl+C interrupts the session. For Windows executables launched from WSL, zrun adds a unique trailing switch and uses Windows PowerShell and CIM to stop the matching game on cancellation. Keep `powershell.exe` on the WSL PATH.
 - `check` resolves the selected plan without checking file availability or printing argument values. Build tools and the game can still print sensitive output. Keep personal settings out of shared repositories.
 
+## Manage a background game
+
+Run these commands in a project directory. Each project can have one managed game. Use the normal foreground command for host/client pairs.
+
+```sh
+zrun start "Solo" --build --json
+zrun status --json
+zrun logs --tail 40 --json
+zrun restart --build --json
+zrun stop --json
+```
+
+- `start [PROFILE]` uses the existing package by default. Add `--build` to build first. A second start fails with `ALREADY_RUNNING`.
+- `status [ID]`, `logs [ID]`, `stop [ID]` and `restart [ID]` default to the most recent instance in this project. For automation, pass the exact `instance_id` from the start result. A stale ID cannot stop a newer game.
+- `restart` rereads the latest instance's profile, stops that game, optionally builds, then returns a new ID and `previous_instance_id`. If the build fails, the game stays stopped. You can retry after fixing the problem. Earlier IDs remain available for status and logs.
+- `stop` terminates the game and waits for it to exit. Save any progress first. Closing the window yourself also ends the session. On WSL the supervisor targets the Windows process by a unique launch marker. The reported `pid` belongs to the local child, which can be the WSL proxy.
+- `logs` returns the last 100 lines of combined engine stdout and stderr. Choose 1 to 10,000 lines with `--tail`. The JSON fields are `lines` and `truncated`. Each read covers at most the final MiB. Windows games receive `-stdout`. Build output stays on the initiating terminal.
+
+A successful `start` confirms process creation. Loading the map can take longer. Check `state` and the engine logs before interacting with the game. A successful `status` means the query succeeded, even when the game failed.
+
+| State | Meaning |
+| --- | --- |
+| `none` | No instance recorded |
+| `starting`, `running`, `stopping` | Supervisor is managing the game |
+| `stopped` | A stop request completed |
+| `exited`, `failed` | Game finished or failed to launch. Check `child_exit_code` or `launch_error` |
+| `lost` | Supervisor disappeared. Check and close any surviving window manually before starting again |
+
+State and logs stay outside the project in `$XDG_STATE_HOME/zrun` (default `~/.local/state/zrun`) or `%LOCALAPPDATA%/zrun` on Windows. Set `ZRUN_STATE_DIR` to an absolute private directory to override this location. Keep the same directory across commands. Logs remain on disk after exit and can contain personal data or engine messages. Delete old instance directories by ID only after the game has stopped. Keep the latest instance directory alongside its project's `current.json`.
+
+## Diagnose a running game
+
+Use `doctor` to check a project before launch. Use `diagnose [ID]` to inspect a managed game. The default is the latest instance in this project.
+
+```sh
+zrun start --build --json
+zrun diagnose --wait 180 --json
+zrun diagnose --json
+zrun logs --tail 40
+```
+
+For unattended runs, pass the ID returned by `start` or `restart` to each command. For example, `zrun diagnose "$id" --wait 180 --json` checks that specific instance even if a different one starts later.
+
+- A snapshot returns immediately after inspection. Exit 0 means no recognized errors. Check `ready` separately. Add `--wait SECONDS` (up to 3600) to require readiness. Waiting ends on a detected error, map entry, termination or timeout. It leaves the game running and allows concurrent stop and restart commands.
+- `map` identifies the last recognized level banner. Zandronum prints this before level initialization. `map_loaded` records a subsequent player or bot entry message on that map. `ready` also requires a running process and no recognized errors in the session. A new banner resets the entry evidence. Quiet solo games, translated messages or mods that suppress entry messages can leave readiness unconfirmed. This is a log-based estimate.
+- Errors include DECORATE and other script diagnostics, ACS linking and runtime errors, missing resources and fatal engine messages. Warnings alone allow success. Check `errors` and `warnings` for `code`, `message`, `origin`, and where available `source`, `line` or `log_line`. Compiler output belongs to the build command.
+- The scan starts at the beginning of the instance log. It retains the first 50 findings of each severity and reports totals in `error_count` and `warning_count`. `diagnostics_truncated` signals omitted findings. Live scans wait for a newline before parsing a partial line. Each line is inspected up to 64 KiB.
+- `origin: launch` records missing absolute file operands when the game starts. Relative paths and wildcards are excluded from this check. `origin: log` comes from the engine output. Keep diagnostic results private if they contain local paths or game messages.
+- Some Windows startup failures appear only in the error window. For new Windows instances, `diagnose` uses PowerShell to check the matching game's fatal error pane. Run it **before closing the window**. These details have `origin: windows_pane` and are available only while the pane is open. If the probe fails, `windows_pane` reports `unavailable` and log checks still run.
+
 ## Diagnose a project
 
 Use `check` to see which project and engine zrun selected. Use `doctor` to verify dependencies before a build. Neither command runs project commands or starts the engine.
@@ -72,7 +124,7 @@ On a clean checkout, a missing build output is pending if a build is configured.
 
 ## Automation
 
-Append `--json` to any command. Each invocation writes one result object to stdout, including on failure. Build and engine logs go to stderr. Capture streams separately and treat logs as private. JSON includes resource paths and profile names and omits raw argument lists.
+Append `--json` to any command. Each invocation writes one result object to stdout, including on failure. Build and foreground engine logs go to stderr. Background game output goes to the per-instance log. Capture streams separately and treat logs as private. JSON includes resource paths and profile names and omits raw argument lists.
 
 ```sh
 zrun list --json
@@ -95,7 +147,7 @@ Read `schema_version` (currently 1), `command`, `ok`, `exit_code` and `errors`. 
 
 - `list` returns `profiles`, a `compounds` object mapping names to host/client pairs, and `default` (null if selection is required).
 - `check` returns `engines` and `dependencies_checked: false`. In `doctor`, each entry in `checks` has an `ok` value of true, false or null (pending build).
-- Launch commands stay in the foreground. The result arrives after the game exits. Since 0.2, game and build failures have distinct zrun exit codes. The original child status is reported separately.
+- The default command, named profiles, `run` and `play` stay in the foreground. The result arrives after the game exits. Since 0.2, game and build failures have distinct zrun exit codes. The original child status is reported separately.
 
 | Exit | Meaning | Example error codes |
 | --- | --- | --- |
@@ -104,7 +156,9 @@ Read `schema_version` (currently 1), `command`, `ok`, `exit_code` and `errors`. 
 | 3 | Project or profile error | `PROJECT_NOT_FOUND`, `INVALID_CONFIG`, `UNKNOWN_PROFILE`, `COMPOUND_MISMATCH` |
 | 4 | Unavailable dependency or existing output | `MISSING_ENGINE`, `MISSING_RESOURCE`, `MISSING_TOOL`, `MISSING_OUTPUT` |
 | 5 | Build failed or produced no usable file | `BUILD_FAILED`, `BUILD_START_FAILED`, `MISSING_OUTPUT` |
-| 6 | Engine or session failed | `LAUNCH_FAILED`, `ENGINE_EXITED`, `HOST_EXITED` |
+| 6 | Engine or session failed | `LAUNCH_FAILED`, `ENGINE_EXITED`, `HOST_EXITED`, `ALREADY_RUNNING`, `UNKNOWN_INSTANCE`, `INSTANCE_BUSY`, `STOP_FAILED` |
+| 7 | Engine diagnostics found errors | `DECORATE_ERROR`, `ACS_ERROR`, `SCRIPT_ERROR`, `RESOURCE_ERROR`, `FATAL_ERROR` |
+| 8 | Readiness wait expired or the game ended | `READY_TIMEOUT`, `GAME_ENDED` |
 | 128 + signal | Interrupted session | `INTERRUPTED` |
 
 Run the tests with `python3 -m unittest -v`. They use temporary projects and stand-in engines.

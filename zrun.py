@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build and launch Zandronum mods from any editor or terminal."""
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import os
@@ -39,6 +40,10 @@ class Report:
         else:
             for error in self.data['errors']:
                 where = f"[{error['profile']}] " if 'profile' in error else ''
+                if 'source' in error:
+                    where += f"{error['source']}:{error['line']} "
+                elif 'log_line' in error:
+                    where += f"log line {error['log_line']} "
                 print(f"zrun: {where}{error['message']}", file=sys.stderr)
         return status
 
@@ -65,7 +70,7 @@ def parse(parser, args, report):
     return parser.parse_args(args)
 
 
-def find_project(file_path=None, directory=None):
+def find_project(file_path=None, directory=None, *, managed=False):
     starts = [Path(p).expanduser().resolve() for p in (file_path, directory) if p]
     if not starts:
         starts = [Path.cwd()]
@@ -80,6 +85,9 @@ def find_project(file_path=None, directory=None):
                 candidate = parent / marker
                 if candidate.is_file():
                     return parent, candidate
+            # Control an existing game even during a branch switch or config edit.
+            if managed and (instance_dir(parent) / 'current.json').is_file():
+                return parent, None
     raise Problem(3, 'PROJECT_NOT_FOUND',
                   'No Zandronum project found. Use -C DIRECTORY or add zandronum.json.')
 
@@ -244,6 +252,8 @@ def stop_windows(tag):
                        timeout=10, check=True, stdout=sys.stderr)
     except (OSError, subprocess.SubprocessError):
         print('zrun: Windows cleanup failed. Check the game window.', file=sys.stderr)
+        return False
+    return True
 
 
 def stop_build_group(process):
@@ -491,14 +501,545 @@ def build(root, commands, report):
                           step=index, child_exit_code=code)
 
 
+# Each project has a private directory with one current instance. The supervisor
+# owns the child handle. Control commands never send signals to saved PIDs.
+INSTANCE_COMMANDS = ('start', 'status', 'logs', 'stop', 'restart', 'diagnose')
+ACTIVE = ('starting', 'running', 'stopping')
+
+
+def instance_dir(root):
+    base = os.environ.get('ZRUN_STATE_DIR')
+    if not base:
+        data = os.environ.get('LOCALAPPDATA' if os.name == 'nt' else 'XDG_STATE_HOME')
+        base = (Path(data) if data else Path.home() / '.local' / 'state') / 'zrun'
+    key = uuid.uuid5(uuid.NAMESPACE_URL, os.path.normcase(str(root))).hex
+    return Path(base).expanduser().resolve() / key
+
+
+@contextmanager
+def locked(path):
+    # The OS releases this lock even if the CLI or supervisor crashes.
+    with path.open('a+b') as stream:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        except PermissionError:
+            if os.name != 'nt':
+                raise
+            yield False
+        else:
+            yield True
+
+
+def save_state(path, data):
+    temp = path.with_suffix('.tmp')
+    temp.write_text(json.dumps(data), encoding='utf-8')
+    temp.replace(path)
+
+
+def instance_state(folder):
+    state = json.loads((folder / 'state.json').read_text(encoding='utf-8'))
+    if state['state'] in ACTIVE:
+        with locked(folder / 'owner') as free:
+            if free:
+                # The supervisor may just have written its final state and exited.
+                state = json.loads((folder / 'state.json').read_text(encoding='utf-8'))
+                if state['state'] in ACTIVE:
+                    state['state'] = 'lost'
+    return state
+
+
+def terminate_game(child, tag):
+    if child.poll() is not None:
+        return True
+    if tag:
+        # Wait for the Windows process to exit through WSL interop. Killing
+        # only the Linux proxy would leave a window with no owner.
+        if not stop_windows(tag):
+            return False
+        try:
+            child.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            return False
+    else:
+        child.terminate()
+        try:
+            child.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+    return True
+
+
+def supervise():
+    # This private entry point receives expanded arguments only over stdin.
+    packet = json.load(sys.stdin)
+    folder = Path(packet['folder'])
+    path = folder / 'state.json'
+    with locked(folder / 'owner') as owner:
+        if not owner:
+            return 1
+        state = json.loads(path.read_text(encoding='utf-8'))
+        tag = packet['tag']
+        command = packet['command']
+        if tag or os.name == 'nt':
+            command.append('-stdout')
+            marker = tag or '-zrun-' + uuid.uuid4().hex
+            (folder / 'windows.tag').write_text(marker, encoding='ascii')
+            command.append(marker)
+        child = None
+        try:
+            if (folder / 'stop').exists():
+                state.update(state='stopped')
+                return 0
+            child = subprocess.Popen(command, cwd=packet['cwd'], stdin=subprocess.DEVNULL,
+                                     stdout=sys.stdout, stderr=sys.stderr)
+            state.update(state='running', pid=child.pid)
+            save_state(path, state)
+            while child.poll() is None:
+                if (folder / 'stop').exists():
+                    state.pop('stop_failed', None)
+                    state.update(state='stopping')
+                    save_state(path, state)
+                    if terminate_game(child, tag):
+                        state.update(state='stopped', child_exit_code=child.returncode)
+                        return 0
+                    (folder / 'stop').unlink(missing_ok=True)
+                    state.update(state='running', stop_failed=True)
+                    save_state(path, state)
+                time.sleep(0.1)
+            state.update(state='exited' if child.returncode == 0 else 'failed',
+                         child_exit_code=child.returncode)
+        except (OSError, ValueError) as exc:
+            state.update(state='failed', launch_error=getattr(exc, 'strerror', None) or 'Invalid launch')
+        finally:
+            if child is not None and child.poll() is None:
+                if not terminate_game(child, tag):
+                    state.update(state='lost')
+            save_state(path, state)
+    return 0
+
+
+def missing_resources(job):
+    # The engine can silently skip a missing -file. Check explicit absolute
+    # operands at launch, before a user edits the profile or restores a file.
+    missing = []
+    for flag, value in resources(job.args):
+        if any(char in value for char in '*?'):
+            continue
+        path = Path(value)
+        if job.windows_tag and PureWindowsPath(value).is_absolute():
+            try:
+                path = Path(wslpath('-u', value))
+            except Problem:
+                missing.append(dict(kind=flag, path=value))
+                continue
+        if path.is_absolute() and not (path.is_file() or (flag == '-file' and path.is_dir())):
+            missing.append(dict(kind=flag, path=value))
+    return missing
+
+
+def start_instance(base, job, report):
+    missing = missing_resources(job)
+    key = uuid.uuid4().hex
+    folder = base / key
+    folder.mkdir(mode=0o700)
+    if missing:
+        save_state(folder / 'missing.json', missing)
+    state = dict(instance_id=key, profile=job.name, state='starting')
+    save_state(folder / 'state.json', state)
+    packet = dict(folder=str(folder), command=[job.program, *job.args], cwd=str(job.cwd),
+                  tag=job.windows_tag)
+    flags = dict(start_new_session=True) if os.name == 'posix' else dict(
+        creationflags=subprocess.CREATE_NO_WINDOW)
+    report.data.update(state)
+    try:
+        with (folder / 'engine.log').open('ab') as log:
+            worker = subprocess.Popen([sys.executable, '-I', str(Path(__file__).resolve()), '__supervise'],
+                                      stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, **flags)
+        save_state(base / 'current.json', key)
+        with worker.stdin:
+            worker.stdin.write(json.dumps(packet).encode('ascii'))
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            state = json.loads((folder / 'state.json').read_text(encoding='utf-8'))
+            if state['state'] != 'starting':
+                break
+            if worker.poll() is not None:
+                state = instance_state(folder)
+                if state['state'] == 'lost':
+                    report.data.update(state)
+                    raise Problem(6, 'SUPERVISOR_FAILED', 'Instance supervisor exited during startup.')
+                break
+            time.sleep(0.05)
+        else:
+            raise Problem(6, 'START_TIMEOUT', 'Timed out waiting for game startup.')
+    except BaseException:
+        (folder / 'stop').touch()
+        raise
+    report.data.update(state)
+    if state['state'] != 'running':
+        raise Problem(6, 'LAUNCH_FAILED' if 'launch_error' in state else 'ENGINE_EXITED',
+                      state.get('launch_error', 'Game exited during startup. Check zrun logs.'))
+    return state
+
+
+def stop_instance(folder, state, report):
+    if state['state'] == 'lost':
+        report.data.update(state)
+        raise Problem(6, 'INSTANCE_LOST', 'Supervisor unavailable. Check the game window manually.')
+    if state['state'] not in ACTIVE:
+        return state
+    request = folder / 'stop'
+    request.touch()
+    deadline = time.monotonic() + 16
+    while time.monotonic() < deadline:
+        state = instance_state(folder)
+        if state['state'] == 'lost' or (state.get('stop_failed') and not request.exists()):
+            report.data.update(state)
+            raise Problem(6, 'STOP_FAILED', 'Cannot confirm game exit. Check the game window.')
+        if state['state'] not in ACTIVE:
+            return state
+        time.sleep(0.1)
+    report.data.update(state)
+    raise Problem(6, 'STOP_TIMEOUT', 'Still waiting for the game to exit. Check zrun status.')
+
+
+def windows_fatal(marker, timeout):
+    # Zandronum ShowErrorPane appends fatal details to a RichEdit control
+    # without writing them to -stdout. Read only the matching game's pane.
+    if not re.fullmatch(r'-zrun-[0-9a-f]{32}', marker):
+        return None
+    script = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$matchesForSession = @(Get-CimInstance Win32_Process -Filter "CommandLine LIKE '% MARKER'")
+if ($matchesForSession.Count -gt 1) { throw 'Ambiguous session marker' }
+foreach ($entry in $matchesForSession) {
+if (!$entry.CommandLine.TrimEnd().EndsWith(' MARKER')) { continue }
+$p = Get-Process -Id $entry.ProcessId -ErrorAction SilentlyContinue
+if (!$p -or $p.StartTime -gt $entry.CreationDate.AddMilliseconds(1)) { continue }
+if ($p.MainWindowTitle -notlike 'Fatal Error - ZANDRONUM*') { continue }
+$window = $p.MainWindowHandle
+if ($p.HasExited -or $window -eq [IntPtr]::Zero) { continue }
+'Execution could not continue.'
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class ZrunPane {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    public static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, UIntPtr size, StringBuilder text, uint flags, uint timeout, out UIntPtr result);
+}
+'@
+$view = [ZrunPane]::FindWindowEx($window, [IntPtr]::Zero, 'RichEdit20W', $null)
+if ($view -ne [IntPtr]::Zero) {
+    $text = New-Object Text.StringBuilder 262144
+    $n = [UIntPtr]::Zero
+    $null = [ZrunPane]::SendMessageTimeout($view, 13, [UIntPtr][uint32]262144, $text, 2, 1000, [ref]$n)
+    $msg = $text.ToString()
+    $i = $msg.LastIndexOf('Execution could not continue.')
+    if ($i -ge 0) { $msg.Substring($i + 'Execution could not continue.'.Length) }
+}
+}
+"""
+    try:
+        result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                                 script.replace('MARKER', marker)], capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode and not result.stdout:
+        return None
+    return result.stdout.decode('utf-8-sig', errors='replace').strip()
+
+
+def log_tail(folder, count):
+    with (folder / 'engine.log').open('rb') as log:
+        size = log.seek(0, os.SEEK_END)
+        start = max(0, size - 1024 * 1024)
+        log.seek(start)
+        lines = log.read(1024 * 1024).decode('utf-8', errors='replace').splitlines()
+    return lines[-count:], bool(start or len(lines) > count)
+
+
+SCRIPT_HEADER = re.compile(r'Script (error|warning), "(.+)" line (\d{1,9}):\s*(.*)', re.I)
+DIAGNOSTICS = [
+    ('ACS_ERROR', re.compile(
+        r'Could not find (?:autoloaded )?ACS (?:function|library) |'
+        r'Not all the libraries used by .+ could be found\.|'
+        r'(?:P_StartScript|P_DoDeferredScripts): Unknown script |'
+        r'(?:Runaway|Divide by zero in|Modulus by zero in|Out of stack space in) script |'
+        r'Unknown P-Code \d+ in script |Function \d+ in script .+ out of range|'
+        r'ACS: (?:I don.t know what .+ is\.|.+ is not an inventory item\.)|'
+        r'(?:ExecuteClientScript|SendNetworkString|RequestScriptPuke): Script .+ (?:doesn.t exist|must be )|'
+        r'Corrupted stack pointer in ACS VM|Bad script definition encountered', re.I)),
+    ('DECORATE_ERROR', re.compile(r'\d+ errors? (?:during actor postprocessing|while parsing DECORATE scripts)|Unknown actor type:', re.I)),
+    ('RESOURCE_ERROR', re.compile(
+        r"Can't find (?:'|map )|Cannot find |Could not (?:stat |find script lump |open (?:file |IWAD ))|"
+        r'Cannot load (?:file |map )|W_AddFile: |IWAD not found|No IWAD found', re.I)),
+    ('RESOURCE_WARNING', re.compile(r'Unknown (?:(?:top|bottom|upper|lower|middle|floor|ceiling) )?texture[: ]|'
+                                    r'Missing texture |Unknown patch .+ in texture |Invalid data encountered for texture ', re.I)),
+    ('ACS_WARNING', re.compile(r'Warning: ACS ', re.I)),
+    ('ENGINE_WARNING', re.compile(r'Warning:\s', re.I)),
+]
+FATAL = re.compile(r'(?:Execution could not continue\.|\*+ DIED WITH FATAL ERROR:|Fatal error(?:\:|$))\s*(.*)', re.I)
+MAP_TITLE = re.compile(r'([A-Za-z0-9_+-]{1,8}) - (.+)')
+SERVER_TITLE = re.compile(r'\*\*\* ([A-Za-z0-9_+-]{1,8}): (.+) \*\*\*')
+
+
+class Diagnostics:
+    def __init__(self):
+        self.errors = []
+        self.warnings = []
+        self.counts = dict(error_count=0, warning_count=0)
+        self.map = None
+        self.banner = False
+        self.entered = None
+        self.pending = None
+        self.number = 0
+        self.skip_rest = False
+
+    def add(self, code, text, location, **fields):
+        warning = code.endswith('_WARNING')
+        entries = self.warnings if warning else self.errors
+        self.counts['warning_count' if warning else 'error_count'] += 1
+        entry = dict(code=code, message=text[:1024], **location, **fields)
+        if len(entries) < 50:
+            entries.append(entry)
+        return entry
+
+    def line(self, raw, *, pane=False):
+        if not pane:
+            self.number += 1
+        location = dict(origin='windows_pane') if pane else dict(origin='log', log_line=self.number)
+        text = re.sub(r'\x1c(?:\[[^]]*\]|.)|\x1b\[[0-9;]*m', '', raw).strip(' \t\r\n')
+        if not text:
+            return
+        if text.startswith('\x1d\x1e'):
+            self.banner = True
+            return
+        # G_DoLoadLevel prints the banner before P_SetupLevel. Require a
+        # subsequent player/bot event before claiming the map was playable.
+        title = MAP_TITLE.fullmatch(text)
+        if title and not self.banner and not re.fullmatch(r'MAP\d+|E\d+M\d+|MM[A-Z0-9_]+', title[1], re.I):
+            title = None
+        self.banner = False
+        title = title or SERVER_TITLE.fullmatch(text)
+        if title:
+            self.map = dict(name=title[1], title=title[2][:256], **location)
+            self.entered = self.pending = None
+            return
+        if self.map and re.fullmatch(r'[^:]{1,128} (?:entered|joined) the game\.', text):
+            self.entered = self.entered or self.number
+            self.pending = None
+            return
+        header = SCRIPT_HEADER.fullmatch(text)
+        fatal = FATAL.fullmatch(text)
+        code = next((code for code, pattern in DIAGNOSTICS if pattern.match(text)), None)
+        if self.pending:
+            wrapper = self.pending['code'] == 'FATAL_ERROR'
+            if wrapper and ((header and header[1].lower() == 'error') or (code and code.endswith('_ERROR'))):
+                # The generic fatal heading and its specific cause are one error.
+                self.counts['error_count'] -= 1
+                if self.errors and self.errors[-1] is self.pending:
+                    self.errors.pop()
+            elif not (header or fatal or code):
+                self.pending['message'] = text[:1024]
+                self.pending = None
+                return
+            self.pending = None
+        if header:
+            severity, source, line, detail = header.groups()
+            if re.search(r'(?:^|[:/\\])decorate(?:\..*)?$|\.dec$|[:/\\]actors[/\\]', source, re.I):
+                kind = 'DECORATE'
+            elif source.lower().endswith('.acs'):
+                kind = 'ACS'
+            else:
+                kind = 'SCRIPT'
+            issue = self.add(f'{kind}_{severity.upper()}', detail or text, location,
+                             source=source[:512], line=int(line))
+            if not detail:
+                self.pending = issue
+        elif fatal:
+            issue = self.add('FATAL_ERROR', fatal[1] or text, location)
+            if not fatal[1]:
+                self.pending = issue
+        elif code:
+            self.add(code, text, location)
+
+    def read(self, stream, live):
+        # Read a finite snapshot even for a noisy running game. Revisit a
+        # partial last line on the next poll, including split UTF-8 sequences.
+        end = os.fstat(stream.fileno()).st_size
+        while stream.tell() < end:
+            start = stream.tell()
+            raw = stream.readline(min(65536, end - start))
+            if not raw:
+                break
+            complete = raw.endswith(b'\n')
+            if self.skip_rest:
+                self.skip_rest = not complete
+                continue
+            if live and not complete and len(raw) < 65536:
+                stream.seek(start)
+                break
+            # Do not interpret the middle of a long line as a new message.
+            self.skip_rest = not complete
+            self.line(raw.decode('utf-8', errors='replace'))
+
+
+def diagnose(folder, wait, report):
+    scan = Diagnostics()
+    deadline = time.monotonic() + wait
+    marker = folder / 'windows.tag'
+    probe_at = 0
+    missing = folder / 'missing.json'
+    if missing.is_file():
+        for item in json.loads(missing.read_text(encoding='utf-8')):
+            scan.add('RESOURCE_ERROR', f"Missing {item['kind']} at launch: {item['path']}",
+                     dict(origin='launch'), **item)
+    with (folder / 'engine.log').open('rb') as stream:
+        while True:
+            state = instance_state(folder)
+            live = state['state'] in ACTIVE
+            scan.read(stream, live)
+            now = time.monotonic()
+            if live and marker.is_file() and now >= probe_at and (not wait or now < deadline):
+                timeout = min(5, max(0.1, deadline - now)) if wait else 5
+                pane = windows_fatal(marker.read_text(encoding='ascii'), timeout)
+                report.data['windows_pane'] = 'unavailable' if pane is None else 'fatal' if pane else 'clear'
+                if pane:
+                    for line in pane.splitlines():
+                        scan.line(line, pane=True)
+                probe_at = time.monotonic() + 3
+                state = instance_state(folder)
+                live = state['state'] in ACTIVE
+                scan.read(stream, live)
+            remaining = deadline - time.monotonic()
+            if scan.errors or scan.entered or not live or remaining <= 0:
+                break
+            time.sleep(min(0.25, remaining))
+    ready = bool(scan.entered and state['state'] == 'running' and not scan.errors)
+    report.data.update(state, map=scan.map, map_loaded=bool(scan.entered), ready=ready,
+                       entered_log_line=scan.entered, warnings=scan.warnings, **scan.counts,
+                       diagnostics_truncated=any(n > 50 for n in scan.counts.values()))
+    report.data['errors'].extend(scan.errors)
+    label = scan.map['name'] if scan.map else 'no map observed'
+    report.info(f"{state['profile']}  {state['state']}  {label}  ready={ready}")
+    report.info(f"{scan.counts['error_count']} errors, {scan.counts['warning_count']} warnings")
+    for warning in scan.warnings:
+        where = (f"{warning['source']}:{warning['line']}" if 'source' in warning
+                 else f"log line {warning['log_line']}" if 'log_line' in warning else warning['origin'])
+        report.info(f"  {warning['code']}  {where}  {warning['message']}")
+    if scan.errors:
+        return 7
+    if state['state'] == 'lost':
+        raise Problem(6, 'INSTANCE_LOST', 'Supervisor unavailable. Check the game window manually.')
+    if state['state'] == 'failed':
+        if 'launch_error' in state:
+            raise Problem(6, 'LAUNCH_FAILED', state['launch_error'])
+        raise Problem(6, 'ENGINE_EXITED', 'Engine exited with an error.')
+    if wait and not ready:
+        if not live:
+            raise Problem(8, 'GAME_ENDED', 'The game is no longer running.')
+        raise Problem(8, 'READY_TIMEOUT', 'No confirmed map entry before the deadline.')
+    return 0
+
+
+def manage(action, name, opts, root, path, report):
+    base = instance_dir(root)
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with locked(base / 'command') as acquired:
+        if not acquired:
+            raise Problem(6, 'INSTANCE_BUSY', 'Another instance operation is in progress.')
+        current = base / 'current.json'
+        latest = json.loads(current.read_text(encoding='utf-8')) if current.exists() else None
+        key = latest if action == 'start' else name or latest
+        if key is not None and (not isinstance(key, str) or not re.fullmatch('[a-f0-9]{32}', key)
+                                or not (base / key / 'state.json').is_file()):
+            raise Problem(6, 'UNKNOWN_INSTANCE', 'Unknown instance ID for this project.')
+        if not key and action != 'start':
+            if action == 'status':
+                report.data.update(state='none', instance_id=None)
+                report.info('No managed instance.')
+                return 0
+            raise Problem(6, 'UNKNOWN_INSTANCE', 'No managed instance for this project.')
+        folder = base / key if key else None
+        if action != 'diagnose':
+            return control_instance(action, name, opts, root, path, report, folder, key == latest)
+    # Pin the requested instance before polling. Never block stop or restart.
+    return diagnose(folder, opts.wait or 0, report)
+
+
+def control_instance(action, name, opts, root, path, report, folder, current):
+    state = instance_state(folder) if folder else {}
+    if action == 'start':
+        if state.get('state') in ACTIVE:
+            report.data.update(state)
+            raise Problem(6, 'ALREADY_RUNNING', 'A game is already running. Use zrun restart.')
+    if action == 'logs':
+        report.data.update(state)
+        lines, truncated = log_tail(folder, opts.tail or 100)
+        report.data.update(lines=lines, truncated=truncated)
+        for line in lines:
+            report.info(line)
+        return 0
+    if action == 'stop':
+        state = stop_instance(folder, state, report)
+    if action in ('start', 'restart'):
+        if action == 'restart' and not current:
+            raise Problem(6, 'NOT_CURRENT', 'Only the latest instance can be restarted.')
+        profiles, pairs, default = read_config(path)
+        profile = state['profile'] if action == 'restart' else name or default
+        if profile in pairs:
+            raise Problem(3, 'COMPOUND_UNSUPPORTED', 'Use a single profile for background sessions.')
+        if profile not in profiles:
+            raise Problem(3, 'UNKNOWN_PROFILE' if profile else 'PROFILE_REQUIRED',
+                          'Choose an available profile. See zrun list.')
+        output, commands, job = plan(root, profiles[profile], False)
+        if job.windows_tag and not shutil.which('powershell.exe'):
+            raise Problem(4, 'MISSING_TOOL', 'WSL needs powershell.exe to stop the Windows game.')
+        if action == 'restart' and not executable(root, job.program):
+            raise Problem(4, 'MISSING_ENGINE', 'Check the engine path and execute permission', path=job.program)
+        if opts.build and not commands:
+            raise Problem(3, 'NO_BUILD', 'No build steps configured.')
+        if not opts.build and (not output.is_file() or not output.stat().st_size):
+            raise Problem(4, 'MISSING_OUTPUT', f'Build output missing or empty: {output}', path=str(output))
+        if action == 'restart':
+            stop_instance(folder, state, report)
+            report.data['previous_instance_id'] = folder.name
+        report.data.update(profile=profile, built=False)
+        if opts.build:
+            build(root, commands, report)
+            if not output.is_file() or not output.stat().st_size:
+                raise Problem(5, 'MISSING_OUTPUT', f'Build output missing or empty: {output}', path=str(output))
+            report.data['built'] = True
+        state = start_instance(instance_dir(root), job, report)
+    report.data.update(state)
+    report.info(f"{state['instance_id']}  {state['profile']}  {state['state']}")
+    return 0
+
+
 def project(args, report):
     parser = Parser(prog='zrun', description=__doc__, allow_abbrev=False,
         epilog='Default: build and launch. Use zrun play --help for standalone files.')
-    parser.add_argument('action', nargs='?', help='build, run, list, check (preview), doctor (verify dependencies), play, or a profile name')
-    parser.add_argument('name', nargs='?', help='Profile or compound for build, run, check or doctor')
+    parser.add_argument('action', nargs='?', help='build, run, list, check (preview), doctor, play, start, status, logs, stop, restart, diagnose, or a profile name')
+    parser.add_argument('name', nargs='?', help='Profile name, or instance ID for status, logs, stop, restart or diagnose')
     parser.add_argument('-C', '--directory', help='Directory to search (default: current directory)')
     parser.add_argument('--file', nargs='?', help='Search ancestors of this editor file first')
     parser.add_argument('-c', '--configuration', help='Select a profile or compound by name')
+    parser.add_argument('--build', action='store_true', help='Build before start or restart')
+    parser.add_argument('--wait', type=float, help='Wait up to this many seconds for map entry with diagnose')
+    parser.add_argument('--tail', type=int, help='Lines to show with logs (default 100)')
     parser.add_argument('--all', action='store_true', help='Check every profile with doctor')
     parser.add_argument('--delay', type=float, default=2, help='Host startup delay in seconds')
     flags = parser.add_mutually_exclusive_group()
@@ -510,7 +1051,7 @@ def project(args, report):
         parser.error('--delay must be between 0 and 300')
     action = opts.action
     name = opts.name
-    if action not in ('list', 'build', 'run', 'check', 'doctor'):
+    if action not in ('list', 'build', 'run', 'check', 'doctor', *INSTANCE_COMMANDS):
         if name:
             parser.error('Unexpected second profile name.')
         action, name = None, action
@@ -522,9 +1063,21 @@ def project(args, report):
         parser.error('Unexpected profile selection.')
     if opts.all and (action != 'doctor' or name or opts.configuration):
         parser.error('Use --all with doctor and no profile name.')
+    if opts.build and action not in ('start', 'restart'):
+        parser.error('Use --build with start or restart.')
+    if opts.wait is not None and (action != 'diagnose' or not 0 < opts.wait <= 3600):
+        parser.error('Use diagnose --wait with a positive timeout up to 3600 seconds.')
+    if opts.tail is not None and (action != 'logs' or not 1 <= opts.tail <= 10000):
+        parser.error('Use logs --tail with a count between 1 and 10000.')
+    if opts.configuration and action in ('status', 'logs', 'stop', 'restart', 'diagnose'):
+        parser.error('Use an instance ID instead of a profile.')
     report.data['command'] = action or 'build-and-run'
-    root, path = find_project(opts.file, opts.directory or Path.cwd())
-    report.data.update(project=str(root), config=str(path))
+    root, path = find_project(opts.file, opts.directory or Path.cwd(), managed=action in INSTANCE_COMMANDS)
+    report.data.update(project=str(root), config=str(path) if path else None)
+    if path is None and action in ('start', 'restart'):
+        raise Problem(3, 'PROJECT_NOT_FOUND', 'Restore the project configuration before launching.')
+    if action in INSTANCE_COMMANDS:
+        return manage(action, name or opts.configuration, opts, root, path, report)
     profiles, pairs, default = read_config(path)
     report.info(f'Project: {root}\nConfig: {path}')
     if action == 'list':
@@ -605,4 +1158,4 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(supervise() if sys.argv[1:] == ['__supervise'] else main())

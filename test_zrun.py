@@ -444,6 +444,272 @@ class Tests(unittest.TestCase):
         error = self.result('Local test', status=6)['errors'][0]
         self.assertEqual((error['code'], error['profile']), ('HOST_EXITED', 'Host'))
 
+    def managed(self):
+        state = patch.dict(os.environ, ZRUN_STATE_DIR=str(self.root / 'private'))
+        state.start()
+        self.addCleanup(state.stop)
+        self.output.write_text('old')
+        self.data['args'] = ['-c', 'import sys,time; print("first", flush=True); '
+                             'print("second", file=sys.stderr, flush=True); time.sleep(45)',
+                             '+send_password', 'not-in-state']
+        self.write()
+
+        def cleanup():
+            subprocess.run([sys.executable, zrun.__file__, 'stop'], cwd=self.root,
+                           capture_output=True, timeout=20)
+        self.addCleanup(cleanup)
+
+    def test_managed_lifecycle(self):
+        self.managed()
+        self.assertEqual(self.result('status')['state'], 'none')
+        start = self.result('start')
+        key = start['instance_id']
+        self.assertEqual(start['state'], 'running')
+        self.assertFalse(start['built'])
+        self.assertEqual(self.result('status', key)['pid'], start['pid'])
+        self.assertEqual(self.result('start', '--build', status=6)['errors'][0]['code'], 'ALREADY_RUNNING')
+        self.assertEqual(self.output.read_text(), 'old')
+        self.assertEqual(self.result('logs', '--tail', '1')['lines'], ['second'])
+        self.assertTrue(self.result('logs', key, '--tail', '1')['truncated'])
+        self.assertEqual(self.cli('logs').stdout.splitlines(), ['first', 'second'])
+        self.assertNotIn('not-in-state', json.dumps(start))
+        for entry in (self.root / 'private').rglob('*.json'):
+            self.assertNotIn('not-in-state', entry.read_text())
+        self.data['args'][1] = 'import time; print("updated", flush=True); time.sleep(45)'
+        self.write()
+        new = self.result('restart', key, '--build')
+        self.assertNotEqual(new['instance_id'], key)
+        self.assertEqual(new['previous_instance_id'], key)
+        self.assertNotIn('child_exit_code', new)
+        self.assertTrue(new['built'])
+        self.assertEqual(self.output.read_text(), 'oldB')
+        self.assertEqual(self.result('stop', key)['state'], 'stopped')
+        self.assertEqual(self.result('restart', key, status=6)['errors'][0]['code'], 'NOT_CURRENT')
+        self.assertEqual(self.result('status')['state'], 'running')
+        self.assertEqual(self.result('logs', key)['lines'], ['first', 'second'])
+        self.assertEqual(self.result('logs')['lines'], ['updated'])
+        self.write().write_text('{')
+        self.assertEqual(self.result('stop')['state'], 'stopped')
+        self.assertEqual(self.result('stop')['state'], 'stopped')
+        self.assertEqual(self.result('status')['state'], 'stopped')
+
+    def test_instance_ids_and_scope(self):
+        self.managed()
+        self.assertEqual(self.result('stop', '../bogus', status=6)['errors'][0]['code'], 'UNKNOWN_INSTANCE')
+        self.result('logs', '--tail', '-1', status=2)
+        self.result('status', '--build', status=2)
+        self.pair()
+        self.write()
+        self.assertEqual(self.result('start', 'Local test', status=3)['errors'][0]['code'],
+                         'COMPOUND_UNSUPPORTED')
+        self.data.pop('configurations')
+        self.data.pop('compounds')
+        self.write()
+        key = self.result('start')['instance_id']
+        other = self.write(self.root / 'other')
+        self.assertEqual(self.result('-C', other.parent, 'stop', key, status=6)['errors'][0]['code'],
+                         'UNKNOWN_INSTANCE')
+        self.assertEqual(self.result('status')['state'], 'running')
+
+    def test_instance_config_disappears_and_failed_rebuild(self):
+        self.managed()
+        key = self.result('start')['instance_id']
+        (self.root / 'zandronum.json').unlink()
+        self.assertEqual(self.result('restart', status=3)['errors'][0]['code'], 'PROJECT_NOT_FOUND')
+        self.assertEqual(self.result('status')['state'], 'running')
+        self.assertEqual(self.result('stop', key)['state'], 'stopped')
+        self.write()
+        self.result('start')
+        self.data['build'] = [[sys.executable, '-c', 'exit(7)']]
+        self.write()
+        self.assertEqual(self.result('restart', '--build', status=5)['errors'][0]['code'], 'BUILD_FAILED')
+        self.assertEqual(self.result('status')['state'], 'stopped')
+
+    def test_instance_concurrent_start(self):
+        self.managed()
+        args = [sys.executable, zrun.__file__, 'start', '--json']
+        with subprocess.Popen(args, cwd=self.root, stdout=subprocess.PIPE) as first:
+            other = subprocess.run(args, cwd=self.root, capture_output=True, timeout=10)
+            outcomes = [json.loads(first.communicate(timeout=10)[0]), json.loads(other.stdout)]
+        self.assertEqual(sum(d['ok'] for d in outcomes), 1)
+        winner, = [d for d in outcomes if d['ok']]
+        loser, = [d for d in outcomes if not d['ok']]
+        self.assertIn(loser['errors'][0]['code'], ('INSTANCE_BUSY', 'ALREADY_RUNNING'))
+        self.assertEqual(self.result('status')['instance_id'], winner['instance_id'])
+
+    def test_managed_exit_and_errors(self):
+        self.managed()
+        self.data['program'] = './absent'
+        self.write()
+        self.assertEqual(self.result('start', status=6)['errors'][0]['code'], 'LAUNCH_FAILED')
+        self.data['program'] = sys.executable
+        self.data['args'] = ['-c', 'import time; print("failed"); time.sleep(0.4); exit(9)']
+        self.write()
+        self.result('start', '--build')
+        for _ in range(30):
+            status = self.result('status')
+            if status['state'] != 'running':
+                break
+            time.sleep(0.05)
+        self.assertEqual((status['state'], status['child_exit_code']), ('failed', 9))
+        self.assertEqual(self.result('logs')['lines'], ['failed'])
+        self.data['build'] = [[sys.executable, '-c', 'exit(8)']]
+        self.write()
+        self.assertEqual(self.result('restart', '--build', status=5)['errors'][0]['code'], 'BUILD_FAILED')
+        self.assertEqual(self.result('status')['state'], 'failed')
+
+    def test_managed_lost_supervisor_and_command_lock(self):
+        self.managed()
+        base = zrun.instance_dir(self.root)
+        self.result('status')
+        with zrun.locked(base / 'command'):
+            self.assertEqual(self.result('start', status=6)['errors'][0]['code'], 'INSTANCE_BUSY')
+        key = 'a' * 32
+        (base / key).mkdir()
+        zrun.save_state(base / 'current.json', key)
+        zrun.save_state(base / key / 'state.json',
+                        dict(instance_id=key, profile='default', state='running', pid=os.getpid()))
+        self.assertEqual(self.result('status')['state'], 'lost')
+        self.assertEqual(self.result('stop', status=6)['errors'][0]['code'], 'INSTANCE_LOST')
+
+    def test_diagnose_script_locations_and_warnings(self):
+        self.managed()
+        key = self.result('start')['instance_id']
+        folder = zrun.instance_dir(self.root) / key
+        with (folder / 'engine.log').open('ab') as log:
+            log.write(b'\x1cGScript warning, "base.pk3:MAPINFO" line 11:\r\nUnknown key\r\n'
+                      b'Script error, "demo.pk3:actors/boss.dec" line 17:\r\nBad actor property\r\n'
+                      b'Script error, "demo.pk3:DECORATE" line 27: Unexpected token\n'
+                      b'Could not find autoloaded ACS library MISS\nP_StartScript: Unknown script 29\n'
+                      b"Can't find 'absent.wad'\nUnknown floor texture 'SKY' in sector 1\n")
+        d = self.result('diagnose', key, status=7)
+        self.assertEqual([e['code'] for e in d['errors']],
+                         ['DECORATE_ERROR', 'DECORATE_ERROR', 'ACS_ERROR', 'ACS_ERROR', 'RESOURCE_ERROR'])
+        self.assertEqual([e['code'] for e in d['warnings']], ['SCRIPT_WARNING', 'RESOURCE_WARNING'])
+        self.assertEqual(d['errors'][0]['line'], 17)
+        self.assertEqual(d['errors'][0]['message'], 'Bad actor property')
+        self.assertEqual(d['errors'][1]['message'], 'Unexpected token')
+        self.assertFalse(d['ready'])
+        self.assertIn('boss.dec:17', self.cli('diagnose', success=False).stderr)
+        self.assertEqual(self.result('status')['state'], 'running')
+
+    def test_diagnose_wait_for_map_and_reset(self):
+        self.managed()
+        self.data['args'] = ['-c', 'import time; print("MAP01 - Hangar", flush=True); '
+                             'time.sleep(.5); print("Ada entered the game.", flush=True); time.sleep(20)']
+        self.write()
+        key = self.result('start')['instance_id']
+        data = self.result('diagnose', '--wait', '4')
+        self.assertTrue(data['ready'])
+        self.assertEqual(data['map']['name'], 'MAP01')
+        self.assertEqual(data['entered_log_line'], 2)
+        with (zrun.instance_dir(self.root) / key / 'engine.log').open('ab') as log:
+            log.write(b'\x1d\x1e\x1e\x1f\n\nNEWHUB - New Hub\nWarning: map message\n')
+        data = self.result('diagnose', key)
+        self.assertEqual(data['map']['name'], 'NEWHUB')
+        self.assertEqual(data['warning_count'], 1)
+        self.assertFalse(data['map_loaded'])
+        self.assertFalse(data['ready'])
+        timeout = self.result('diagnose', '--wait', '0.1', status=8)
+        self.assertEqual(timeout['errors'][0]['code'], 'READY_TIMEOUT')
+        self.assertEqual(self.result('status')['state'], 'running')
+
+    def test_diagnose_does_not_hold_stop_lock_or_switch_instances(self):
+        self.managed()
+        key = self.result('start')['instance_id']
+        with subprocess.Popen([sys.executable, zrun.__file__, 'diagnose', key, '--wait', '5', '--json'],
+                              cwd=self.root, stdout=subprocess.PIPE) as waiting:
+            time.sleep(0.3)
+            self.assertNotEqual(self.result('restart')['instance_id'], key)
+            data = json.loads(waiting.communicate(timeout=3)[0])
+            self.assertEqual(data['instance_id'], key)
+            self.assertEqual(data['errors'][0]['code'], 'GAME_ENDED')
+
+    def test_diagnose_history_and_missing_operands(self):
+        self.managed()
+        self.result('diagnose', status=6)
+        self.result('logs', '--wait', '2', status=2)
+        self.result('diagnose', '--wait', 'nan', status=2)
+        self.result('diagnose', '-c', 'unknown', status=2)
+        missing = self.root / 'gone.wad'
+        self.data['args'] += ['-file', str(missing), 'relative.wad', '+send_password', 'private-token']
+        self.write()
+        key = self.result('start')['instance_id']
+        self.result('stop')
+        missing.touch()
+        self.write().unlink()
+        data = self.result('diagnose', key, status=7)
+        self.assertEqual(data['errors'][0]['origin'], 'launch')
+        self.assertEqual(data['errors'][0]['path'], str(missing))
+        self.assertNotIn('private-token', json.dumps(data))
+        self.assertFalse(data['ready'])
+
+    def test_diagnose_windows_pane(self):
+        self.managed()
+        key = self.result('start')['instance_id']
+        folder = zrun.instance_dir(self.root) / key
+        marker = '-zrun-' + 'c' * 32
+        (folder / 'windows.tag').write_text(marker)
+        pane = ('Execution could not continue.\r\n\r\nScript error, "example.pk3:decorate" line 2:\r\n'
+                '"example" is an unknown actor property\r\n')
+        with patch.object(zrun, 'windows_fatal', return_value=pane) as probe:
+            report = zrun.Report(True)
+            self.assertEqual(zrun.diagnose(folder, 0, report), 7)
+            probe.assert_called_once_with(marker, 5)
+            self.assertEqual(report.data['error_count'], 1)
+            error, = report.data['errors']
+            self.assertEqual((error['code'], error['origin'], error['line']),
+                             ('DECORATE_ERROR', 'windows_pane', 2))
+        with patch('subprocess.run') as run:
+            self.assertIsNone(zrun.windows_fatal('invalid', 1))
+            run.assert_not_called()
+            run.side_effect = subprocess.TimeoutExpired('powershell.exe', 1)
+            self.assertIsNone(zrun.windows_fatal(marker, 1))
+
+    def test_diagnose_early_errors_large_log_and_stopped_map(self):
+        self.managed()
+        key = self.result('start')['instance_id']
+        self.result('stop')
+        folder = zrun.instance_dir(self.root) / key
+        (folder / 'engine.log').write_bytes(
+            b'Runaway script "Sticky" terminated\n' + b'x' * (1024 * 1024 + 1) +
+            b'\n' + b'Unknown texture: "missing"\n' * 70 +
+            b'*** MAP02: Castle ***\nAda entered the game.\nDivide by zero in script 34')
+        data = self.result('diagnose', status=7)
+        self.assertEqual([e['code'] for e in data['errors']], ['ACS_ERROR', 'ACS_ERROR'])
+        self.assertEqual(data['errors'][-1]['log_line'], 75)
+        self.assertEqual(data['warning_count'], 70)
+        self.assertEqual(len(data['warnings']), 50)
+        self.assertTrue(data['diagnostics_truncated'])
+        self.assertTrue(data['map_loaded'])
+        self.assertFalse(data['ready'])
+
+    def test_diagnose_failed_launch_without_log(self):
+        self.managed()
+        self.data['program'] = './absent'
+        self.write()
+        self.result('start', status=6)
+        d = self.result('diagnose', status=6)
+        self.assertEqual(d['errors'][0]['code'], 'LAUNCH_FAILED')
+        self.assertFalse(d['ready'])
+
+    def test_diagnose_partial_write_and_noise(self):
+        scan = zrun.Diagnostics()
+        with tempfile.TemporaryFile() as stream:
+            stream.write(b"ACS is using system time.\nStory - Test\nAda entered the game.\n"
+                         b"Bob: error and warning\nP_StartScript: Unknown scr")
+            stream.seek(0)
+            scan.read(stream, True)
+            self.assertIsNone(scan.entered)
+            self.assertEqual(scan.errors, [])
+            offset = stream.tell()
+            stream.seek(0, os.SEEK_END)
+            stream.write(b'ipt "missing"\n')
+            stream.seek(offset)
+            scan.read(stream, True)
+            self.assertEqual(scan.errors[0]['log_line'], 5)
+            self.assertEqual(scan.errors[0]['code'], 'ACS_ERROR')
+
     def test_bad_config(self):
         for value in ([], {'build': ['oops']}, {'configurations': [{}]},
                       {'program': '${unknown}'}, {'program': 7}):
