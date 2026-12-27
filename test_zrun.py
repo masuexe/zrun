@@ -213,6 +213,133 @@ class Tests(unittest.TestCase):
             zrun.stop_windows(marker)
             self.assertIn(marker, run.call_args.args[0][-1])
 
+    def result(self, *args, status=0):
+        proc = self.cli(*args, '--json', success=status == 0)
+        self.assertEqual(proc.returncode, status, proc.stderr + proc.stdout)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data['exit_code'], status)
+        self.assertEqual(data['ok'], status == 0)
+        self.assertEqual(data['schema_version'], 1)
+        self.assertEqual(bool(data['errors']), status != 0)
+        return data
+
+    def test_json_discovery_and_usage_errors(self):
+        self.assertEqual(self.result('list', status=3)['errors'][0]['code'], 'PROJECT_NOT_FOUND')
+        self.assertEqual(self.result('--bad-option', status=2)['errors'][0]['code'], 'INVALID_ARGUMENT')
+        self.assertEqual(self.result('play', status=2)['errors'][0]['code'], 'INVALID_ARGUMENT')
+        self.assertIn('doctor', self.result('--help')['help'])
+        self.write().write_text('{invalid json')
+        self.assertEqual(self.result('doctor', status=3)['errors'][0]['code'], 'INVALID_CONFIG')
+
+    def test_json_list_check_and_selection(self):
+        self.pair()
+        self.data['defaultConfiguration'] = 'Local test'
+        self.write()
+        listing = self.result('list')
+        self.assertEqual(listing['default'], 'Local test')
+        self.assertEqual(listing['profiles'], ['Host', 'Join'])
+        self.assertEqual(listing['compounds']['Local test'], ['Host', 'Join'])
+        preview = self.result('check')
+        self.assertFalse(preview['dependencies_checked'])
+        self.assertEqual([j['profile'] for j in preview['engines']], ['Host', 'Join'])
+        self.assertEqual(self.result('doctor', 'bad', status=3)['errors'][0]['code'], 'UNKNOWN_PROFILE')
+        self.assertFalse(self.output.exists())
+
+    def test_doctor_never_runs_commands_and_distinguishes_first_build(self):
+        self.write()
+        data = self.result('doctor')
+        self.assertIsNone(data['checks'][-1]['ok'])
+        self.assertFalse(self.output.exists())
+        self.assertFalse((self.root / 'ran').exists())
+        self.data.pop('build')
+        self.write()
+        data = self.result('doctor', status=4)
+        self.assertEqual(data['errors'][0]['code'], 'MISSING_OUTPUT')
+
+    def test_doctor_reports_all_missing_paths_without_arguments(self):
+        self.data.pop('args')
+        self.data.update(program='./absent', build=[['./no-tool', 'private-token'],
+                         [sys.executable, 'gone.py']],
+                         preArgs=['-iwad', 'lost.wad', '-file', 'one.pk3', 'two.pk3'],
+                         postArgs=['-file', 'three.pk3', '+send_password', 'private-token'])
+        self.write()
+        self.assertTrue(self.result('check')['ok'])
+        data = self.result('--json', 'doctor', status=4)
+        self.assertNotIn('private-token', json.dumps(data))
+        self.assertNotIn('private-token', self.cli('doctor', success=False).stderr)
+        self.assertEqual([e['code'] for e in data['errors']],
+                         ['MISSING_ENGINE', 'MISSING_BUILD_TOOL', 'MISSING_SCRIPT']
+                         + ['MISSING_RESOURCE'] * 4)
+        self.assertEqual(Path(data['errors'][-1]['path']).name, 'three.pk3')
+        self.assertEqual(data['errors'][0]['profile'], 'default')
+
+    def test_doctor_all_without_default_and_incompatible_pair(self):
+        self.pair()
+        self.write()
+        self.assertEqual(self.result('doctor', status=3)['errors'][0]['code'], 'PROFILE_REQUIRED')
+        data = self.result('doctor', '--all')
+        self.assertEqual({c['profile'] for c in data['checks']}, {'Host', 'Join'})
+        self.data['configurations'][1]['buildOutput'] = 'other.pk3'
+        self.write()
+        self.assertEqual(self.result('doctor', '--all', status=3)['errors'][0]['code'],
+                         'COMPOUND_MISMATCH')
+        self.assertFalse(self.output.exists())
+
+    def test_declared_tools_and_empty_output(self):
+        self.data['requiredTools'] = [sys.executable, './missing-acc']
+        self.write()
+        self.output.touch()
+        problems = self.result('doctor', status=4)['errors']
+        self.assertEqual([e['code'] for e in problems], ['MISSING_TOOL', 'MISSING_OUTPUT'])
+
+    def test_doctor_reports_client_dependency_with_profile(self):
+        self.pair()
+        self.data['configurations'][1]['args'] = ['-file', 'missing.pk3']
+        self.write()
+        result = self.result('doctor', 'Local test', status=4)
+        self.assertEqual([e['profile'] for e in result['errors']], ['Join'])
+
+    def test_doctor_directories_and_missing_operands(self):
+        self.data['args'] = ['-file', '.', '+map', 'MAP01']
+        self.write()
+        self.result('doctor')
+        self.data['args'] = ['-iwad', '-file', 'a.pk3']
+        self.write()
+        self.result('doctor', status=3)
+
+    def test_json_keeps_child_output_separate(self):
+        self.data['build'][0][2] += '; print("compiler output")'
+        self.data['args'] = ['-c', 'print("game output")']
+        self.write()
+        proc = self.cli('--json')
+        data = json.loads(proc.stdout)
+        self.assertTrue(data['ok'])
+        self.assertTrue(data['built'])
+        self.assertIn('compiler output', proc.stderr)
+        self.assertIn('game output', proc.stderr)
+        self.assertFalse(self.result('run')['built'])
+        self.assertTrue(self.result('build')['built'])
+
+    def test_json_reports_failed_stage_and_original_status(self):
+        self.data['build'] = [[sys.executable, '-c', 'print("compiler"); exit(7)']]
+        self.data['args'] = ['-c', 'exit(7)']
+        self.write()
+        self.assertEqual(self.result('run', status=4)['errors'][0]['code'], 'MISSING_OUTPUT')
+        self.output.write_text('previous build')
+        build = self.result('build', status=5)['errors'][0]
+        engine = self.result('run', status=6)['errors'][0]
+        self.assertEqual((build['code'], build['step'], build['child_exit_code']), ('BUILD_FAILED', 1, 7))
+        self.assertEqual((engine['code'], engine['child_exit_code']), ('ENGINE_EXITED', 7))
+
+    def test_json_play_and_host_failure(self):
+        data = self.result('play', '--iwad', 'missing.wad', 'addon.pk3', status=4)
+        self.assertEqual(data['errors'][0]['code'], 'MISSING_RESOURCE')
+        self.pair()
+        self.data['configurations'][0]['args'] = ['-c', 'exit(8)']
+        self.write()
+        error = self.result('Local test', status=6)['errors'][0]
+        self.assertEqual((error['code'], error['profile']), ('HOST_EXITED', 'Host'))
+
     def test_bad_config(self):
         for value in ([], {'build': ['oops']}, {'configurations': [{}]},
                       {'program': '${unknown}'}, {'program': 7}):
