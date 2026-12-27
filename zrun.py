@@ -246,6 +246,22 @@ def stop_windows(tag):
         print('zrun: Windows cleanup failed. Check the game window.', file=sys.stderr)
 
 
+def stop_build_group(process):
+    # A wrapper can exit before its compiler. Give the entire private group
+    # one grace period, reaping the wrapper as soon as it exits.
+    deadline = time.monotonic() + 3
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+        while time.monotonic() < deadline:
+            process.poll()
+            os.killpg(process.pid, 0)
+            time.sleep(0.05)
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
 def launch(jobs, delay, report, *, build_step=None):
     processes = []
     # Build scripts often start a compiler or packer. Forward cancellation
@@ -315,25 +331,15 @@ def launch(jobs, delay, report, *, build_step=None):
                 if job.windows_tag and (stopped or process.poll() is None):
                     stop_windows(job.windows_tag)
             for process in reversed(processes):
-                if process.poll() is None:
-                    if build_group:
-                        try:
-                            os.killpg(process.pid, signal.SIGTERM)
-                        except ProcessLookupError:
-                            pass
-                    else:
-                        process.terminate()
+                if build_group and stopped:
+                    stop_build_group(process)
+                elif process.poll() is None:
+                    process.terminate()
             for process in processes:
                 try:
                     process.wait(timeout=3)
                 except subprocess.TimeoutExpired:
-                    if build_group:
-                        try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                    else:
-                        process.kill()
+                    process.kill()
                     process.wait()
         finally:
             for sig, handler in previous.items():

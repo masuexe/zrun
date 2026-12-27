@@ -309,6 +309,26 @@ class Tests(unittest.TestCase):
             self.assertEqual(json.loads(out)['errors'][0]['code'], 'INTERRUPTED')
             self.assertTrue((self.root / 'stopped').exists())
 
+    @unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'POSIX build groups')
+    def test_build_stop_escalates_after_wrapper_exits(self):
+        compiler = ('import signal, pathlib, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
+                    'pathlib.Path("ready").touch(); time.sleep(7); pathlib.Path("late").touch()')
+        self.data['build'] = [['sh', '-c', '"$1" -c "$2"; wait', 'wrapper', sys.executable, compiler]]
+        self.write()
+        with subprocess.Popen([sys.executable, zrun.__file__, 'build', '--json'], cwd=self.root,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            for _ in range(100):
+                if (self.root / 'ready').exists():
+                    break
+                time.sleep(0.03)
+            self.assertTrue((self.root / 'ready').exists())
+            proc.terminate()
+            # The compiler inherits stderr. EOF requires it to exit too.
+            out, err = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 143, err)
+            self.assertEqual(json.loads(out)['errors'][0]['code'], 'INTERRUPTED')
+            self.assertFalse((self.root / 'late').exists())
+
     def test_build_start_error_keeps_step(self):
         self.data['build'].append(['./absent-compiler'])
         self.write()
