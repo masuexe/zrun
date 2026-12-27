@@ -9,6 +9,7 @@ from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -202,7 +203,7 @@ def engine(root, name, program, args, *, preview=False):
     return Launch(name, program, args, root)
 
 
-def plan(root, profile, build_only, *, preview=False):
+def plan(root, profile, build_only, *, preview=False, engine_override=None):
     platform = {'win32': 'windows', 'darwin': 'macos'}.get(sys.platform, 'linux')
     profile = {**profile, **profile.get(platform, {})}
     variables = {'workspaceFolder': str(root), 'projectRoot': str(root),
@@ -222,7 +223,7 @@ def plan(root, profile, build_only, *, preview=False):
     else:
         args = [*argv(profile.get('preArgs', []), variables, 'preArgs'),
                 '-file', output, *argv(profile.get('postArgs', []), variables, 'postArgs')]
-    program = expand(profile.get('program', ''), variables)
+    program = engine_override or expand(profile.get('program', ''), variables)
     job = engine(root, profile['name'], program, args, preview=preview)
     job.required_tools = tuple(argv(profile.get('requiredTools', []), variables, 'requiredTools'))
     return Path(output), commands, job
@@ -503,7 +504,7 @@ def build(root, commands, report):
 
 # Each project has a private directory with one current instance. The supervisor
 # owns the child handle. Control commands never send signals to saved PIDs.
-INSTANCE_COMMANDS = ('start', 'status', 'logs', 'stop', 'restart', 'diagnose')
+INSTANCE_COMMANDS = ('start', 'status', 'logs', 'stop', 'restart', 'diagnose', 'console', 'screenshot')
 ACTIVE = ('starting', 'running', 'stopping')
 
 
@@ -614,8 +615,15 @@ def supervise():
             if (folder / 'stop').exists():
                 state.update(state='stopped')
                 return 0
+            env = os.environ.copy()
+            if state['bridge']:
+                with socket.socket() as port:
+                    port.bind(('127.0.0.1', 0))
+                    state['bridge_port'] = port.getsockname()[1]
+                env.update(ZANDRONUM_BRIDGE_PORT=str(state['bridge_port']),
+                           ZANDRONUM_BRIDGE_PARENT_PID=str(os.getpid()))
             try:
-                child = subprocess.Popen(command, cwd=packet['cwd'], stdin=subprocess.DEVNULL,
+                child = subprocess.Popen(command, cwd=packet['cwd'], env=env, stdin=subprocess.DEVNULL,
                                          stdout=sys.stdout, stderr=sys.stderr)
             except (OSError, ValueError) as exc:
                 state.update(state='failed', launch_error=getattr(exc, 'strerror', None) or 'Invalid launch')
@@ -666,14 +674,14 @@ def missing_resources(job):
     return missing
 
 
-def start_instance(base, job, report):
+def start_instance(base, job, report, *, bridge=False):
     missing = missing_resources(job)
     key = uuid.uuid4().hex
     folder = base / key
     folder.mkdir(mode=0o700)
     if missing:
         save_state(folder / 'missing.json', missing)
-    state = dict(instance_id=key, profile=job.name, state='starting')
+    state = dict(instance_id=key, profile=job.name, state='starting', bridge=bridge)
     save_state(folder / 'state.json', state)
     packet = dict(folder=str(folder), command=[job.program, *job.args], cwd=str(job.cwd),
                   tag=job.windows_tag)
@@ -734,12 +742,7 @@ def stop_instance(folder, state, report):
     raise Problem(6, 'STOP_TIMEOUT', 'Still waiting for the game to exit. Check zrun status.')
 
 
-def windows_fatal(marker, timeout):
-    # Zandronum ShowErrorPane appends fatal details to a RichEdit control
-    # without writing them to -stdout. Read only the matching game's pane.
-    if not re.fullmatch(r'-zrun-[0-9a-f]{32}', marker):
-        return None
-    script = r"""
+WINDOWS_TARGET = r"""
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $matchesForSession = @(Get-CimInstance Win32_Process -Filter "CommandLine LIKE '% MARKER'")
@@ -748,6 +751,15 @@ foreach ($entry in $matchesForSession) {
 if (!$entry.CommandLine.TrimEnd().EndsWith(' MARKER')) { continue }
 $p = Get-Process -Id $entry.ProcessId -ErrorAction SilentlyContinue
 if (!$p -or $p.StartTime -gt $entry.CreationDate.AddMilliseconds(1)) { continue }
+"""
+
+
+def windows_fatal(marker, timeout):
+    # Zandronum ShowErrorPane appends fatal details to a RichEdit control
+    # without writing them to -stdout. Read only the matching game's pane.
+    if not re.fullmatch(r'-zrun-[0-9a-f]{32}', marker):
+        return None
+    script = WINDOWS_TARGET + r"""
 if ($p.MainWindowTitle -notlike 'Fatal Error - ZANDRONUM*') { continue }
 $window = $p.MainWindowHandle
 if ($p.HasExited -or $window -eq [IntPtr]::Zero) { continue }
@@ -981,6 +993,268 @@ def diagnose(folder, wait, report):
     return 0
 
 
+def require_running(folder):
+    state = instance_state(folder)
+    if state['state'] != 'running':
+        raise Problem(6, 'INSTANCE_NOT_RUNNING', 'The selected instance is not running.')
+    return state
+
+
+def bridge_command(folder, state, command, wait, *, capture=False):
+    """Use the hooks engine's loopback protocol. Never replay a sent command."""
+    if not state.get('bridge'):
+        raise Problem(6, 'BRIDGE_DISABLED', 'Start a native hooks engine with zrun start --bridge.')
+    port = state['bridge_port']
+    deadline = time.monotonic() + wait
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError
+        return seconds
+
+    def messages(sock):
+        buffer = bytearray()
+        while True:
+            sock.settimeout(remaining())
+            chunk = sock.recv(65536)
+            if not chunk:
+                raise ConnectionError
+            buffer.extend(chunk)
+            if len(buffer) > 1024 * 1024:
+                raise ValueError
+            while b'\n' in buffer:
+                end = buffer.index(10)
+                item = json.loads(buffer[:end].decode('utf-8', errors='replace'))
+                del buffer[:end + 1]
+                if not isinstance(item, dict):
+                    raise ValueError
+                yield item
+
+    sent = False
+    try:
+        while True:
+            require_running(folder)
+            try:
+                sock = socket.create_connection(('127.0.0.1', port), timeout=remaining())
+                break
+            except ConnectionRefusedError:
+                time.sleep(min(0.2, remaining()))
+        with sock:
+            replies = messages(sock)
+            hello = next(replies)
+            if (hello.get('v') != 1 or hello.get('t') != 'hello' or hello.get('engine') != 'zandronum'
+                    or hello.get('pid') != state['pid'] or not isinstance(hello.get('caps'), list)
+                    or 'cmd' not in hello['caps']):
+                raise Problem(6, 'BRIDGE_MISMATCH', 'Bridge did not identify the expected game process.')
+            require_running(folder)
+            nonce = uuid.uuid4().hex
+            start, end = f'ZRUN_BEGIN_{nonce}', f'ZRUN_END_{nonce}'
+            # A screenshot acknowledges itself by writing a complete PNG.
+            # Echo markers would otherwise be rendered on top of the HUD.
+            text = command if capture else f'echo {start}; {command}; echo {end}'
+            packet = dict(v=1, t='cmd', text=text)
+            sock.settimeout(remaining())
+            sent = True
+            sock.sendall((json.dumps(packet, ensure_ascii=False, separators=(',', ':')) + '\n').encode())
+            if capture:
+                return []
+            output = []
+            size = 0
+            collecting = False
+            for reply in replies:
+                remaining()
+                text = reply.get('text')
+                if reply.get('t') != 'out' or not isinstance(text, str):
+                    continue
+                if text.strip() == start:
+                    collecting = True
+                elif collecting and text.strip() == end:
+                    return ''.join(output).splitlines()
+                elif collecting:
+                    size += len(text)
+                    if size > 1024 * 1024:
+                        raise Problem(6, 'REPLY_TOO_LARGE', 'Console output exceeded the response limit.')
+                    output.append(text)
+    except Problem:
+        raise
+    except (OSError, ValueError, TypeError) as exc:
+        if sent:
+            raise Problem(6, 'COMMAND_UNCONFIRMED', 'No complete reply. The command may have run.') from exc
+        raise Problem(6, 'BRIDGE_UNAVAILABLE', 'Check the hooks engine and startup logs, or increase --wait.') from exc
+
+
+def windows_capture(marker, timeout):
+    if not re.fullmatch(r'-zrun-[0-9a-f]{32}', marker):
+        raise Problem(6, 'INVALID_MARKER', 'Invalid game instance marker.')
+    # PrintWindow can return the startup console after rendering has begun.
+    # Request a fresh frame of just the matched window, never the desktop.
+    script = WINDOWS_TARGET + r"""
+if ($p.MainWindowTitle -like 'Fatal Error - ZANDRONUM*') { throw 'Check zrun diagnose' }
+$window = $p.MainWindowHandle
+if ($p.HasExited -or $window -eq [IntPtr]::Zero) { continue }
+$metadata = "$env:SystemRoot\System32\WinMetadata"
+$null = [Reflection.Assembly]::LoadWithPartialName("System.Runtime.WindowsRuntime")
+$refs = @("System.Runtime.WindowsRuntime.dll", "System.Runtime.dll",
+          "System.Runtime.InteropServices.WindowsRuntime.dll",
+          "$metadata\Windows.Graphics.winmd", "$metadata\Windows.Foundation.winmd",
+          "$metadata\Windows.Storage.winmd")
+$source = @'
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
+using Windows.Graphics.Capture;
+using Windows.Graphics.DirectX;
+using Windows.Graphics.DirectX.Direct3D11;
+using Windows.Graphics.Imaging;
+using Windows.Storage.Streams;
+
+public static class ZrunCapture {
+    [ComImport, Guid("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface CaptureInterop {
+        IntPtr CreateForWindow(IntPtr window, ref Guid iid);
+    }
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("d3d11.dll")] static extern int D3D11CreateDevice(IntPtr adapter, int driver, IntPtr software,
+        uint flags, IntPtr levels, uint count, uint sdk, out IntPtr device, IntPtr level, IntPtr context);
+    [DllImport("d3d11.dll")] static extern int CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgi, out IntPtr device);
+
+    static IDirect3DDevice Device() {
+        IntPtr d3d, dxgi, device;
+        Guid iid = new Guid("54EC77FA-1377-44E6-8C32-88FD5F44C84C");
+        Marshal.ThrowExceptionForHR(D3D11CreateDevice(IntPtr.Zero, 1, IntPtr.Zero, 32, IntPtr.Zero, 0, 7,
+                                                    out d3d, IntPtr.Zero, IntPtr.Zero));
+        Marshal.ThrowExceptionForHR(Marshal.QueryInterface(d3d, ref iid, out dxgi));
+        Marshal.ThrowExceptionForHR(CreateDirect3D11DeviceFromDXGIDevice(dxgi, out device));
+        return (IDirect3DDevice)Marshal.GetObjectForIUnknown(device);
+    }
+
+    static void Await(Windows.Foundation.IAsyncInfo op) {
+        while (op.Status == Windows.Foundation.AsyncStatus.Started) System.Threading.Thread.Sleep(5);
+    }
+    public static byte[] Capture(IntPtr hwnd, uint pid) {
+        uint owner;
+        var factory = (CaptureInterop)WindowsRuntimeMarshal.GetActivationFactory(typeof(GraphicsCaptureItem));
+        var iid = new Guid("79C3F95B-31F7-4EC2-A464-632EF5D30760");
+        if (IsIconic(hwnd) || GetWindowThreadProcessId(hwnd, out owner) == 0 || owner != pid)
+            throw new Exception("No game window");
+        var item = (GraphicsCaptureItem)Marshal.GetObjectForIUnknown(factory.CreateForWindow(hwnd, ref iid));
+        using (var device = Device())
+        using (var pool = Direct3D11CaptureFramePool.CreateFreeThreaded(device, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, item.Size))
+        using (var session = pool.CreateCaptureSession(item)) {
+            session.StartCapture();
+            bool warm = false;
+            for (int i = 0; i < 120; i++) {
+                System.Threading.Thread.Sleep(20);
+                using (var frame = pool.TryGetNextFrame()) {
+                    if (frame == null) continue;
+                    if (!warm) { warm = true; continue; }
+                    var copy = SoftwareBitmap.CreateCopyFromSurfaceAsync(frame.Surface);
+                    Await(copy);
+                    using (var bitmap = copy.GetResults())
+                    using (var stream = new InMemoryRandomAccessStream()) {
+                        var create = BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
+                        Await(create);
+                        var encoder = create.GetResults();
+                        encoder.SetSoftwareBitmap(bitmap);
+                        var flush = encoder.FlushAsync();
+                        Await(flush);
+                        flush.GetResults();
+                        using (var reader = new DataReader(stream.GetInputStreamAt(0))) {
+                            var load = reader.LoadAsync((uint)stream.Size);
+                            Await(load);
+                            byte[] data = new byte[load.GetResults()];
+                            reader.ReadBytes(data);
+                            return data;
+                        }
+                    }
+                }
+            }
+        }
+        throw new TimeoutException();
+    }
+}
+'@
+$cp = New-Object System.CodeDom.Compiler.CompilerParameters
+$cp.GenerateInMemory = $true
+$cp.ReferencedAssemblies.AddRange([string[]]$refs)
+$provider = New-Object Microsoft.CSharp.CSharpCodeProvider
+$result = $provider.CompileAssemblyFromSource($cp, $source)
+if ($result.Errors.HasErrors) { throw ($result.Errors | Out-String) }
+$capture = $result.CompiledAssembly.GetType("ZrunCapture")
+if ($p.HasExited) { throw 'Game ended' }
+$data = $capture::Capture($window, $p.Id)
+if ($p.HasExited) { throw 'Game ended' }
+[Console]::OpenStandardOutput().Write($data,0,$data.Length)
+}
+"""
+    try:
+        result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+                                 script.replace('MARKER', marker)], capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Problem(6, 'CAPTURE_FAILED', 'Windows Graphics Capture did not respond.') from exc
+    if result.returncode or not result.stdout:
+        raise Problem(6, 'CAPTURE_FAILED', 'No fresh game frame. Check the desktop, window and capture support.')
+    return result.stdout
+
+
+def png_size(path):
+    if not path.is_file() or path.stat().st_size < 45:
+        return None
+    with path.open('rb') as image:
+        header = image.read(24)
+        image.seek(-12, os.SEEK_END)
+        if (header[:16] == b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR'
+                and image.read() == b'\x00\x00\x00\x00IEND\xaeB\x60\x82'):
+            return int.from_bytes(header[16:20], 'big'), int.from_bytes(header[20:24], 'big')
+    return None
+
+
+def screenshot(folder, state, wait, report):
+    path = folder / f'shot-{uuid.uuid4().hex}.png'
+    if state.get('bridge'):
+        target = path.as_posix()
+        if re.search(r'[";\x00-\x1f]', target):
+            raise Problem(6, 'CAPTURE_FAILED', 'Use a simple ZRUN_STATE_DIR for engine screenshots.')
+        deadline = time.monotonic() + wait
+        bridge_command(folder, state, f'screenshot "{target}"', wait, capture=True)
+        while not png_size(path) and time.monotonic() < deadline:
+            require_running(folder)
+            time.sleep(0.05)
+    elif (folder / 'windows.tag').is_file():
+        marker = (folder / 'windows.tag').read_text(encoding='ascii')
+        data = windows_capture(marker, wait)
+        require_running(folder)
+        with path.open('xb') as image:
+            image.write(data)
+    else:
+        raise Problem(6, 'CAPTURE_UNSUPPORTED', 'Use a Windows game or a native --bridge instance.')
+    size = png_size(path)
+    if not size:
+        raise Problem(6, 'CAPTURE_FAILED', 'No complete PNG received. Check screenshot_type and engine logs.')
+    report.data.update(path=str(path), width=size[0], height=size[1])
+    report.info(str(path))
+    return 0
+
+
+def runtime_action(folder, opts, report):
+    state = require_running(folder)
+    report.data.update(state)
+    with locked(folder / 'interaction') as free:
+        if not free:
+            raise Problem(6, 'INSTANCE_BUSY', 'Another runtime request is in progress.')
+        if opts.action == 'console':
+            lines = bridge_command(folder, state, opts.name.strip(), opts.wait or 10)
+            report.data['lines'] = lines
+            for line in lines:
+                report.info(line)
+            if any(line.startswith(('Unknown command "', 'No map ')) for line in lines):
+                raise Problem(6, 'COMMAND_REJECTED', 'Engine rejected the command. Check the reply.')
+            return 0
+        return screenshot(folder, state, opts.wait or 10, report)
+
+
 def manage(action, name, opts, root, path, report):
     base = instance_dir(root)
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1000,10 +1274,12 @@ def manage(action, name, opts, root, path, report):
                 return 0
             raise Problem(6, 'UNKNOWN_INSTANCE', 'No managed instance for this project.')
         folder = base / key if key else None
-        if action != 'diagnose':
+        if action not in ('diagnose', 'console', 'screenshot'):
             return control_instance(action, name, opts, root, path, report, folder, key == latest)
     # Pin the requested instance before polling. Never block stop or restart.
-    return diagnose(folder, opts.wait or 0, report)
+    if action == 'diagnose':
+        return diagnose(folder, opts.wait or 0, report)
+    return runtime_action(folder, opts, report)
 
 
 def control_instance(action, name, opts, root, path, report, folder, current):
@@ -1031,7 +1307,11 @@ def control_instance(action, name, opts, root, path, report, folder, current):
         if profile not in profiles:
             raise Problem(3, 'UNKNOWN_PROFILE' if profile else 'PROFILE_REQUIRED',
                           'Choose an available profile. See zrun list.')
-        output, commands, job = plan(root, profiles[profile], False)
+        bridge = opts.bridge or (action == 'restart' and state.get('bridge', False))
+        override = os.environ.get('ZANDRONUM_EXE') if bridge else None
+        output, commands, job = plan(root, profiles[profile], False, engine_override=override)
+        if bridge and job.windows_tag:
+            raise Problem(4, 'BRIDGE_PLATFORM', 'Use a native hooks engine via ZANDRONUM_EXE for --bridge.')
         if job.windows_tag and not shutil.which('powershell.exe'):
             raise Problem(4, 'MISSING_TOOL', 'WSL needs powershell.exe to stop the Windows game.')
         if action == 'restart' and not executable(root, job.program):
@@ -1049,7 +1329,7 @@ def control_instance(action, name, opts, root, path, report, folder, current):
             if not output.is_file() or not output.stat().st_size:
                 raise Problem(5, 'MISSING_OUTPUT', f'Build output missing or empty: {output}', path=str(output))
             report.data['built'] = True
-        state = start_instance(instance_dir(root), job, report)
+        state = start_instance(instance_dir(root), job, report, bridge=bridge)
     report.data.update(state)
     report.info(f"{state['instance_id']}  {state['profile']}  {state['state']}")
     return 0
@@ -1058,13 +1338,15 @@ def control_instance(action, name, opts, root, path, report, folder, current):
 def project(args, report):
     parser = Parser(prog='zrun', description=__doc__, allow_abbrev=False,
         epilog='Default: build and launch. Use zrun play --help for standalone files.')
-    parser.add_argument('action', nargs='?', help='build, run, list, check (preview), doctor, play, start, status, logs, stop, restart, diagnose, or a profile name')
-    parser.add_argument('name', nargs='?', help='Profile name, or instance ID for status, logs, stop, restart or diagnose')
+    parser.add_argument('action', nargs='?', help='build, run, list, check (preview), doctor, play, start, status, logs, stop, restart, diagnose, console, screenshot, or a profile name')
+    parser.add_argument('name', nargs='?', help='Profile, instance ID or quoted console command')
     parser.add_argument('-C', '--directory', help='Directory to search (default: current directory)')
     parser.add_argument('--file', nargs='?', help='Search ancestors of this editor file first')
     parser.add_argument('-c', '--configuration', help='Select a profile or compound by name')
+    parser.add_argument('--bridge', action='store_true', help='Use a native Zandronum MCP hooks engine for runtime commands')
     parser.add_argument('--build', action='store_true', help='Build before start or restart')
-    parser.add_argument('--wait', type=float, help='Wait up to this many seconds for map entry with diagnose')
+    parser.add_argument('--id', help='Target a specific instance with console')
+    parser.add_argument('--wait', type=float, help='Timeout for diagnose, console or screenshot, in seconds')
     parser.add_argument('--tail', type=int, help='Lines to show with logs (default 100)')
     parser.add_argument('--all', action='store_true', help='Check every profile with doctor')
     parser.add_argument('--delay', type=float, default=2, help='Host startup delay in seconds')
@@ -1089,13 +1371,26 @@ def project(args, report):
         parser.error('Unexpected profile selection.')
     if opts.all and (action != 'doctor' or name or opts.configuration):
         parser.error('Use --all with doctor and no profile name.')
+    if opts.bridge and action not in ('start', 'restart'):
+        parser.error('Use --bridge with start or restart.')
     if opts.build and action not in ('start', 'restart'):
         parser.error('Use --build with start or restart.')
-    if opts.wait is not None and (action != 'diagnose' or not 0 < opts.wait <= 3600):
-        parser.error('Use diagnose --wait with a positive timeout up to 3600 seconds.')
+    if opts.wait is not None and (action not in ('diagnose', 'console', 'screenshot') or not 0 < opts.wait <= 3600):
+        parser.error('Use --wait with diagnose, console or screenshot and a timeout up to 3600 seconds.')
+    if action in INSTANCE_COMMANDS and name == '':
+        parser.error('Use a nonempty instance ID, profile or command.')
+    if action == 'console':
+        if (not name or not name.strip() or len(name.encode()) > 1024 or '//' in name
+                or re.search(r'[\x00-\x1f;]', name) or name.count('"') % 2):
+            parser.error('Pass a single quoted console command without comments or separators.')
+        if opts.id is not None and not opts.id:
+            parser.error('Use a nonempty instance ID.')
+        name = opts.id
+    elif opts.id is not None:
+        parser.error('Use --id with console.')
     if opts.tail is not None and (action != 'logs' or not 1 <= opts.tail <= 10000):
         parser.error('Use logs --tail with a count between 1 and 10000.')
-    if opts.configuration and action in ('status', 'logs', 'stop', 'restart', 'diagnose'):
+    if opts.configuration and action in INSTANCE_COMMANDS and action != 'start':
         parser.error('Use an instance ID instead of a profile.')
     report.data['command'] = action or 'build-and-run'
     root, path = find_project(opts.file, opts.directory or Path.cwd(), managed=action in INSTANCE_COMMANDS)

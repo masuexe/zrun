@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zrun-zandronum"
-version = "0.4.0"
+version = "0.5.0"
 description = "Build and launch Zandronum mods from a terminal or editor, including Windows engines from WSL."
 readme = "README.md"
 license = "MIT"

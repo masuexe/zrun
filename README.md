@@ -94,6 +94,37 @@ A successful `start` confirms process creation. Loading the map can take longer.
 
 State and logs stay outside the project in `$XDG_STATE_HOME/zrun` (default `~/.local/state/zrun`) or `%LOCALAPPDATA%/zrun` on Windows. Set `ZRUN_STATE_DIR` to an absolute private directory to override this location. Keep the same directory across commands. Logs remain on disk after exit and can contain personal data or engine messages. Delete old instance directories by ID only after the game has stopped. Keep the latest instance directory alongside its project's `current.json`.
 
+## Inspect and control a running game
+
+### Capture a screenshot
+
+Run `zrun screenshot [ID] --json` for a managed instance. The result includes the PNG `path`, `width` and `height`. The image stays in the instance's private directory. Treat it as private game output.
+
+- A Windows game launched from WSL or native Windows uses Windows Graphics Capture through Windows PowerShell. This captures the game window including its frame. Keep the window restored on an active desktop. The command skips the first frame because Windows can cache a startup image. A minimized game, an unavailable desktop, a blocked capture API or a window that stops presenting frames can produce `CAPTURE_FAILED`.
+- A game started with `--bridge` uses the engine's own screenshot command. Use PNG for `screenshot_type`. This also works for an offscreen renderer that supplies a screenshot buffer.
+
+### Send console commands
+
+Console interaction requires a native [Zandronum MCP hooks engine](https://github.com/rc4l/ZandronumMCP). The standard Windows game still supports normal launches, diagnostics and window capture. In WSL, use a Linux hooks executable for console interaction. Run zrun in native Windows Python to use a Windows hooks executable.
+
+Set `ZANDRONUM_EXE` to the hooks executable or use a profile whose program is already a hooks build. Only `--bridge` launches prefer this environment variable over the project engine. The game files and launch arguments still come from the profile.
+
+```sh
+zrun start --bridge --build --json
+zrun console "gameversion" --wait 120 --json
+zrun console "get fullscreen" --json
+zrun console "map MM2DW1" --json
+zrun screenshot --json
+zrun stop
+```
+
+For automation use `zrun console "get fullscreen" --id "$id" --json` to pin the target. A restart preserves bridge mode and returns a new ID. Keep the same engine setting across restarts. A plain `start` after stopping goes back to the profile's default engine.
+
+- Pass one trusted console command as a single argument. No line breaks, semicolons or comments. A console command can change the game or its settings. Do not send credentials. Responses and command markers can appear in the console, HUD and logs.
+- The hooks engine listens on a local loopback port. Use bridge mode on a trusted machine. zrun checks the engine PID before sending and permits one runtime interaction at a time per instance. Keep other MCP clients on separate instances.
+- `lines` contains the response between unique echo markers. Success confirms console dispatch. A map change or other deferred effect may still be in progress. Check `diagnose` and `logs` for the result.
+- Console and screenshot requests default to a 10-second timeout. Use `--wait SECONDS` to allow for engine startup. If the reply is incomplete, `COMMAND_UNCONFIRMED` means the command may have run. Check the game before repeating it. zrun never automatically resends it.
+
 ## Diagnose a running game
 
 Use `doctor` to check a project before launch. Use `diagnose [ID]` to inspect a managed game. The default is the latest instance in this project.
@@ -157,6 +188,7 @@ Read `schema_version` (currently 1), `command`, `ok`, `exit_code` and `errors`. 
 | 4 | Unavailable dependency or existing output | `MISSING_ENGINE`, `MISSING_RESOURCE`, `MISSING_TOOL`, `MISSING_OUTPUT` |
 | 5 | Build failed or produced no usable file | `BUILD_FAILED`, `BUILD_START_FAILED`, `MISSING_OUTPUT` |
 | 6 | Engine or session failed | `LAUNCH_FAILED`, `ENGINE_EXITED`, `HOST_EXITED`, `ALREADY_RUNNING`, `UNKNOWN_INSTANCE`, `INSTANCE_BUSY`, `STOP_FAILED` |
+| 6 | Runtime interaction failed | `BRIDGE_DISABLED`, `BRIDGE_UNAVAILABLE`, `BRIDGE_MISMATCH`, `COMMAND_UNCONFIRMED`, `CAPTURE_FAILED` |
 | 7 | Engine diagnostics found errors | `DECORATE_ERROR`, `ACS_ERROR`, `SCRIPT_ERROR`, `RESOURCE_ERROR`, `FATAL_ERROR` |
 | 8 | Readiness wait expired or the game ended | `READY_TIMEOUT`, `GAME_ENDED` |
 | 128 + signal | Interrupted session | `INTERRUPTED` |

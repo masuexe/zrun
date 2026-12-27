@@ -743,6 +743,112 @@ class Tests(unittest.TestCase):
             self.assertEqual(zrun.diagnose(folder, 0, report), 7)
         self.assertEqual(report.data['errors'][0]['message'], 'Execution could not continue.')
 
+    def bridge_project(self, mode='normal'):
+        self.managed()
+        env = patch.dict(os.environ, ZANDRONUM_EXE=sys.executable)
+        env.start()
+        self.addCleanup(env.stop)
+        self.data['program'] = './configured-engine'
+        self.data['args'] = ['-c', r'''
+import base64, json, os, pathlib, socket, sys, time
+mode = sys.argv[1]
+def send(stream, **data):
+    stream.write(json.dumps(dict(v=1, **data)).encode()+b'\n')
+    stream.flush()
+with socket.socket() as sock:
+    sock.bind(('127.0.0.1', int(os.environ['ZANDRONUM_BRIDGE_PORT'])))
+    sock.listen()
+    while True:
+        client, _ = sock.accept()
+        with client, client.makefile('rwb') as stream:
+            send(stream, t='hello', engine='zandronum', pid=os.getpid() + (mode == 'wrong'), caps=['cmd'])
+            data = stream.readline()
+            if not data:
+                continue
+            with open('calls', 'ab') as log:
+                log.write(data)
+            if mode == 'disconnect':
+                continue
+            text = json.loads(data)['text']
+            if text.startswith('screenshot "'):
+                path = pathlib.Path(text.split('"')[1])
+                png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+                with path.open('wb') as f:
+                    f.write(png[:-12])
+                    f.flush()
+                    time.sleep(0.15)
+                    f.write(png[-12:])
+                continue
+            before, cmd, after = text.split('; ')
+            send(stream, t='out', text='previous noise\n')
+            send(stream, t='out', text=before[5:]+'\n')
+            reply = 'Unknown command "bad"' if cmd == 'bad' else 'reply '+cmd
+            send(stream, t='out', text=reply+'\n')
+            send(stream, t='out', text=after[5:]+'\n')
+''', mode]
+        self.write()
+        return self.result('start', '--bridge')
+
+    def test_console_replies_restart_and_old_id(self):
+        first = self.bridge_project()
+        self.assertTrue(first['bridge'])
+        key = first['instance_id']
+        self.assertEqual(self.result('console', 'get fullscreen', '--id', key)['lines'],
+                         ['reply get fullscreen'])
+        self.assertEqual(self.cli('console', 'echo 测试').stdout.strip(), 'reply echo 测试')
+        self.assertEqual(self.result('console', 'bad', status=6)['errors'][0]['code'], 'COMMAND_REJECTED')
+        self.assertTrue(self.result('restart')['bridge'])
+        self.assertEqual(self.result('console', 'get foo', '--id', key, status=6)['errors'][0]['code'],
+                         'INSTANCE_NOT_RUNNING')
+        self.assertEqual(self.result('console', 'gameversion')['lines'], ['reply gameversion'])
+
+    def test_console_verifies_hello_before_sending(self):
+        self.bridge_project('wrong')
+        self.assertEqual(self.result('console', 'gameversion', status=6)['errors'][0]['code'], 'BRIDGE_MISMATCH')
+        self.assertFalse((self.root / 'calls').exists())
+
+    def test_console_does_not_resend(self):
+        self.bridge_project('disconnect')
+        data = self.result('console', 'echo test', status=6)
+        self.assertEqual(data['errors'][0]['code'], 'COMMAND_UNCONFIRMED')
+        self.assertEqual(len((self.root / 'calls').read_text().splitlines()), 1)
+
+    def test_bridge_screenshot_waits_for_png_without_hud_markers(self):
+        key = self.bridge_project()['instance_id']
+        data = self.result('screenshot', key)
+        path = Path(data['path'])
+        self.assertEqual((data['width'], data['height']), (1, 1))
+        self.assertEqual(path.parent, zrun.instance_dir(self.root) / key)
+        self.assertEqual(zrun.png_size(path), (1, 1))
+        self.assertNotIn('echo', (self.root / 'calls').read_text())
+
+    def test_runtime_errors_and_serialization(self):
+        self.managed()
+        self.result('status', '--bridge', status=2)
+        self.result('console', status=2)
+        self.result('console', 'echo a; map MAP01', status=2)
+        self.result('console', 'echo a\nmap MAP01', status=2)
+        self.result('console', 'get foo', '--id', '', status=2)
+        self.result('screenshot', '--id', 'x', status=2)
+        key = self.result('start')['instance_id']
+        folder = zrun.instance_dir(self.root) / key
+        self.assertEqual(self.result('console', 'gameversion', status=6)['errors'][0]['code'], 'BRIDGE_DISABLED')
+        with zrun.locked(folder / 'interaction'):
+            self.assertEqual(self.result('screenshot', status=6)['errors'][0]['code'], 'INSTANCE_BUSY')
+        self.result('stop')
+        self.assertEqual(self.result('screenshot', key, status=6)['errors'][0]['code'], 'INSTANCE_NOT_RUNNING')
+
+    def test_windows_capture_guard(self):
+        with patch('subprocess.run') as run:
+            with self.assertRaises(zrun.Problem):
+                zrun.windows_capture('not a marker', 1)
+            run.assert_not_called()
+            run.return_value = subprocess.CompletedProcess([], 1, b'', b'')
+            with self.assertRaises(zrun.Problem) as failure:
+                zrun.windows_capture('-zrun-'+'2'*32, 1)
+            self.assertEqual(failure.exception.error['code'], 'CAPTURE_FAILED')
+            self.assertIn(" -zrun-" + '2'*32, run.call_args.args[0][-1])
+
     def test_bad_config(self):
         for value in ([], {'build': ['oops']}, {'configurations': [{}]},
                       {'program': '${unknown}'}, {'program': 7}):
