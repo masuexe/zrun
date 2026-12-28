@@ -260,6 +260,12 @@ class Tests(unittest.TestCase):
         with patch.dict(os.environ, ZRUN_ENGINE=str(self.root / 'missing')):
             self.assertEqual(self.result('which', status=4)['errors'][0]['code'], 'MISSING_ENGINE')
 
+    def test_empty_bridge_override_uses_project_engine(self):
+        profile = dict(self.data, name='solo')
+        with patch.dict(os.environ, ZRUN_ENGINE='missing'):
+            _, _, job = zrun.plan(self.root, profile, False, engine_override='')
+        self.assertTrue(Path(job.program).samefile(sys.executable))
+
     def test_portable_example_without_engine(self):
         directory = Path(__file__).resolve().parent / 'examples' / 'portable'
         with patch.dict(os.environ, ZRUN_ENGINE=''), patch.object(zrun, 'discover_engine', return_value=None):
@@ -282,6 +288,9 @@ class Tests(unittest.TestCase):
         with patch.object(zrun, 'host_platform', return_value='macos'), \
                 patch.object(zrun, 'install_candidates', return_value=[self.root / 'broken.app', app]), \
                 patch('shutil.which', return_value=None):
+            with self.assertRaises(zrun.Problem) as failure:
+                zrun.engine(self.root, 'solo', 'Missing.app', [])
+            self.assertEqual(failure.exception.error['code'], 'MISSING_ENGINE')
             self.assertEqual(zrun.discover_engine('macos'), str(game))
             job = zrun.engine(self.root, 'solo', app.name, [])
             self.assertEqual(job.program, str(game))

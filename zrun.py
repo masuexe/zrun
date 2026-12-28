@@ -194,6 +194,8 @@ def host_platform():
 
 def bundle_program(bundle):
     # Run the bundle executable directly so the supervisor owns the game.
+    if not bundle.exists():
+        raise Problem(4, 'MISSING_ENGINE', f'Cannot find {bundle}', path=str(bundle))
     try:
         with (bundle / 'Contents' / 'Info.plist').open('rb') as stream:
             info = plistlib.load(stream)
@@ -285,7 +287,7 @@ def engine(root, name, program, args, *, preview=False):
                           '-zrun-' + uuid.uuid4().hex, program_error=exc)
     if '/' in program or '\\' in program:
         program = project_path(program, root)
-    else:
+    elif program != 'zandronum':
         program = shutil.which(program) or program
     if platform == 'wsl' and program.lower().endswith('.exe'):
         if not preview:
@@ -317,7 +319,7 @@ def plan(root, profile, build_only, *, preview=False, engine_override=None):
     else:
         args = [*argv(profile.get('preArgs', []), variables, 'preArgs'),
                 '-file', output, *argv(profile.get('postArgs', []), variables, 'postArgs')]
-    program = engine_override
+    program = engine_override or None
     if program is None and 'program' in profile:
         program = expand(profile['program'], variables)
     job = engine(root, profile['name'], program, args, preview=preview)
