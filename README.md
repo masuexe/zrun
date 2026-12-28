@@ -4,7 +4,7 @@ Build a Zandronum mod and launch it from the same terminal command in any editor
 
 ## Install
 
-Use Python 3.10 or newer. The launcher uses only the standard library.
+Use Python 3.10 or newer on Windows, macOS, Linux or WSL. On Windows, use `py` in place of `python3`. The launcher uses only the standard library.
 
 ```sh
 git clone https://github.com/masuexe/zrun.git
@@ -14,15 +14,31 @@ python3 zrun.py --help
 
 For a global command, run `uv tool install .` or `pipx install .` in the checkout. You can also put the executable `zrun.py` on your PATH as `zrun`. Install inside WSL if you build there.
 
+## Find the engine
+
+Run `zrun which` from any directory to see the default executable. Use `zrun which --json` for the path and detected platform. This command ignores project settings. To inspect a particular project, run `zrun check` for a preview or `zrun doctor` to check dependencies.
+
+For normal launches, an explicit project `program` or `play --engine` wins. If you omit it, zrun uses `ZRUN_ENGINE` when set. Otherwise it looks for `zandronum` on PATH and then in common install locations. The literal program name `zandronum` requests that lookup directly.
+
+| Platform | Examples of locations checked after PATH |
+| --- | --- |
+| Windows | Program Files, per-user Programs and `C:/Games/Zandronum` |
+| macOS | `~/Applications/Zandronum.app`, `/Applications/Zandronum.app` and Homebrew bin directories |
+| Linux | `~/.local/bin`, `/usr/games` and `/opt/zandronum` |
+| WSL | Linux locations followed by Windows installs under `/mnt/c`. PATH also accepts `zandronum.exe`. |
+
+For a custom installation, set `ZRUN_ENGINE` to an absolute executable path on that machine. macOS also accepts a path ending in `.app`. zrun reads `CFBundleExecutable` and runs the program inside the bundle so it can track the game process.
+
 ## Play existing mods
 
 Pass files in load order. Supply your own engine, IWAD and mods.
 
 ```sh
+zrun play --iwad wads/doom2.wad mods/example.pk3 --map MAP01
 zrun play --engine /mnt/c/Games/Zandronum/zandronum.exe --iwad /mnt/c/wads/doom2.wad base.pk3 addon.wad --map MAP01
 ```
 
-The default engine for `play` is `zandronum` on PATH. This command skips project discovery and builds.
+The `play` command skips project discovery and builds. To save the first example, copy the [portable zandronum.json](examples/portable/zandronum.json) into the directory containing `wads/` and `mods/`, adjust the filenames and run `zrun run`.
 
 ## Use a project
 
@@ -48,7 +64,6 @@ Use `-c NAME` to disambiguate names that match commands. The launcher searches u
 
 ```json
 {
-  "program": "zandronum",
   "build": [["bash", "tools/build.sh"]],
   "buildOutput": "out/build.pk3",
   "preArgs": ["-iwad", "${projectRoot}/wads/doom2.wad"],
@@ -56,13 +71,24 @@ Use `-c NAME` to disambiguate names that match commands. The launcher searches u
 }
 ```
 
-Replace the build command with your project's own. See the [host/client example](examples/zandronum.json) for a CBINS project. Adjust engine paths, compiler setup and output filename for your machine. Stock CBINS 2.0 expects Windows ACC. WSL projects can use an existing Linux build script.
+Replace the build command with your project's own. See the [host/client example](examples/zandronum.json) for a CBINS project. Use a build command and output filename that work on the target machine. Stock CBINS 2.0 expects Windows ACC. WSL projects can use an existing Linux build script.
 
 - Use strict JSON. Each build step is an argument array, run directly at the project root. A failed step or missing or empty output blocks launch. Your build handles freshness. Close any game using the package before rebuilding.
 - The engine receives `preArgs`, then `-file` and the absolute build output, then `postArgs`. An explicit `args` array replaces that sequence. The output is still required. Use absolute resource paths or `${projectRoot}`. Other variables are `${workspaceFolder}`, `${buildOutput}`, `${python}` and `${launcherRoot}`.
-- Named configurations inherit project fields. The active platform object (`linux`, `windows` or `macos`) overrides fields last. WSL selects `linux`. For Windows engines under WSL, use Linux paths for build steps and output. zrun translates absolute engine arguments with `wslpath` and launches from the executable directory.
+- Named configurations inherit project fields. The active platform object (`windows`, `macos`, `linux` or `wsl`) overrides fields last. WSL applies `linux` first for compatibility, then `wsl`. Native Linux ignores `wsl`. For Windows engines under WSL, use Linux paths for build steps and output. zrun translates absolute engine arguments with `wslpath` and launches from the executable directory.
 - A compound names two distinct configurations with identical build steps and output. The host starts first. The client starts after two seconds (adjust with `--delay 5`). The timer does not probe server readiness. Both processes must stay in the foreground. When one ends, zrun stops the other. Ctrl+C interrupts the session. For Windows executables launched from WSL, zrun adds a unique trailing switch and uses Windows PowerShell and CIM to stop the matching game on cancellation. Keep `powershell.exe` on the WSL PATH.
 - `check` resolves the selected plan without checking file availability or printing argument values. Build tools and the game can still print sensitive output. Keep personal settings out of shared repositories.
+
+For projects that need different engines, add the relevant overrides to the JSON object. Omit these fields to share a configuration across machines using automatic discovery.
+
+```json
+{
+  "windows": { "program": "D:/Games/Zandronum/zandronum.exe" },
+  "macos": { "program": "/Applications/Zandronum.app" },
+  "linux": { "program": "/opt/zandronum/zandronum" },
+  "wsl": { "program": "/mnt/d/Games/Zandronum/zandronum.exe" }
+}
+```
 
 ## Manage a background game
 
@@ -164,7 +190,7 @@ zrun build --json
 zrun run Solo --json
 ```
 
-Read `schema_version` (currently 1), `command`, `ok`, `exit_code` and `errors`. Branch on `errors[].code` rather than matching human messages. A result may include `profile`, `path`, `step` or `child_exit_code` on an error. For example, a missing file produces an error like this one.
+Read `schema_version` (currently 1), `platform`, `command`, `ok`, `exit_code` and `errors`. Branch on `errors[].code` rather than matching human messages. A result may include `profile`, `path`, `step` or `child_exit_code` on an error. For example, a missing file produces an error like this one.
 
 ```json
 {
@@ -193,7 +219,7 @@ Read `schema_version` (currently 1), `command`, `ok`, `exit_code` and `errors`. 
 | 8 | Readiness wait expired or the game ended | `READY_TIMEOUT`, `GAME_ENDED` |
 | 128 + signal | Interrupted session | `INTERRUPTED` |
 
-Run the tests with `python3 -m unittest -v`. They use temporary projects and stand-in engines.
+Run the tests with `python3 -m unittest -v`. The [test workflow](.github/workflows/test.yml) runs the suite on Windows, macOS and Ubuntu with Python 3.12, installs the CLI and checks the portable example. Tests use temporary projects and stand-in engines. They do not verify graphics, audio or actual gameplay.
 
 ## License
 

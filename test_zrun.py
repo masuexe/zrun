@@ -1,5 +1,6 @@
 """CLI integration tests with temporary projects and stand-in engines."""
 import json
+import plistlib
 from pathlib import Path
 import os
 import signal
@@ -171,7 +172,7 @@ class Tests(unittest.TestCase):
         self.data.pop('args')
         self.data.update(preArgs=['-file', 'base.pk3'], postArgs=['-file', 'addon.pk3'],
                          linux={'program': 'engine'})
-        with patch.object(sys, 'platform', 'linux'), patch('shutil.which', return_value=None):
+        with patch.object(zrun, 'host_platform', return_value='linux'), patch('shutil.which', return_value=None):
             out, _, job = zrun.plan(self.root, dict(self.data, name='sample'), False)
         self.assertEqual(job.program, 'engine')
         self.assertEqual(job.args, ['-file', 'base.pk3', '-file', str(out), '-file', 'addon.pk3',
@@ -179,7 +180,7 @@ class Tests(unittest.TestCase):
 
     @unittest.skipIf(sys.platform == 'win32', 'POSIX path semantics')
     def test_wsl_paths(self):
-        with patch.object(sys, 'platform', 'linux'), patch.object(zrun, 'wslpath',
+        with patch.object(zrun, 'host_platform', return_value='wsl'), patch.object(zrun, 'wslpath',
                 side_effect=['/mnt/c/App Folder/game.exe', r'C:\my mod.pk3']) as convert:
             job = zrun.engine(self.root, 'ws', r'C:\App Folder\game.exe',
                               ['-file', '/mnt/c/my mod.pk3', '+map', 'MAP01'])
@@ -188,6 +189,128 @@ class Tests(unittest.TestCase):
         self.assertEqual(job.args, ['-file', r'C:\my mod.pk3', '+map', 'MAP01',
                                     '+set', 'fullscreen', '0'])
         self.assertRegex(job.windows_tag, r'^-zrun-[a-f0-9]{32}$')
+
+    def test_host_platform(self):
+        with patch.dict(os.environ, WSL_INTEROP='', WSL_DISTRO_NAME=''), \
+                patch('os.uname', create=True) as uname, patch.object(sys, 'platform', 'linux'):
+            uname.return_value.release = '6.1'
+            self.assertEqual(zrun.host_platform(), 'linux')
+            uname.return_value.release = '6.1-microsoft-standard-WSL2'
+            self.assertEqual(zrun.host_platform(), 'wsl')
+            uname.return_value.release = '6.1'
+            os.environ['WSL_DISTRO_NAME'] = 'Ubuntu'
+            self.assertEqual(zrun.host_platform(), 'wsl')
+            for platform, expected in [('win32', 'windows'), ('darwin', 'macos')]:
+                with patch.object(sys, 'platform', platform):
+                    self.assertEqual(zrun.host_platform(), expected)
+
+    def test_wsl_inherits_linux_then_applies_profile(self):
+        self.data.pop('args')
+        self.data.update(linux=dict(program='engine', preArgs=['base']),
+                         wsl=dict(buildOutput='wsl.pk3', postArgs=['old']),
+                         configurations=[dict(name='solo', wsl=dict(postArgs=['local']))])
+        profiles, _, _ = zrun.read_config(self.write())
+        with patch.object(zrun, 'host_platform', return_value='wsl'), patch('shutil.which', return_value=None):
+            output, _, job = zrun.plan(self.root, profiles['solo'], False)
+        self.assertEqual(output, self.root / 'wsl.pk3')
+        self.assertEqual(job.program, 'engine')
+        self.assertEqual(job.args[:4], ['base', '-file', str(output), 'local'])
+        self.data['wsl'] = 'bad'
+        with self.assertRaisesRegex(ValueError, 'wsl must be an object'):
+            zrun.read_config(self.write())
+
+    def test_native_linux_never_uses_wslpath(self):
+        with patch.object(zrun, 'host_platform', return_value='linux'), patch.object(zrun, 'wslpath') as convert:
+            job = zrun.engine(self.root, 'solo', './test.exe', ['/mod.pk3'])
+        convert.assert_not_called()
+        self.assertFalse(job.windows_tag)
+        self.assertEqual(job.args[0], '/mod.pk3')
+        self.assertFalse(any(p.suffix == '.exe' for p in zrun.install_candidates('linux')))
+        self.assertTrue(any(p.suffix == '.exe' for p in zrun.install_candidates('wsl')))
+
+    def test_discover_path_then_install_folder(self):
+        game = self.root / 'Zandronum' / 'zandronum.exe'
+        game.parent.mkdir()
+        game.touch()
+        game.chmod(0o755)
+        with patch.dict(os.environ, ProgramFiles=str(self.root)), patch('shutil.which') as which:
+            which.return_value = sys.executable
+            self.assertEqual(zrun.discover_engine('windows'), sys.executable)
+            which.return_value = None
+            self.assertEqual(zrun.discover_engine('windows'), str(game))
+            which.side_effect = [None, str(game)]
+            self.assertEqual(zrun.discover_engine('wsl'), str(game))
+            self.assertEqual(which.call_args.args, ('zandronum.exe',))
+
+    def test_which_and_engine_priority(self):
+        with patch.dict(os.environ, ZRUN_ENGINE=sys.executable):
+            result = self.result('which')
+            self.assertEqual(result['platform'], zrun.host_platform())
+            self.assertTrue(Path(result['program']).samefile(sys.executable))
+            self.data.pop('program')
+            self.write()
+            self.cli()
+            self.assertTrue((self.root / 'ran').exists())
+            with patch.object(zrun, 'launch', return_value=0) as run:
+                zrun.play(['--iwad', __file__, str(self.output)])
+                self.assertTrue(Path(run.call_args.args[0][0].program).samefile(sys.executable))
+            self.data['program'] = './missing-engine'
+            self.write()
+            self.assertEqual(self.result('doctor', status=4)['errors'][0]['code'], 'MISSING_ENGINE')
+        with patch.dict(os.environ, ZRUN_ENGINE=str(self.root / 'missing')):
+            self.assertEqual(self.result('which', status=4)['errors'][0]['code'], 'MISSING_ENGINE')
+
+    def test_portable_example_without_engine(self):
+        directory = Path(__file__).resolve().parent / 'examples' / 'portable'
+        with patch.dict(os.environ, ZRUN_ENGINE=''), patch.object(zrun, 'discover_engine', return_value=None):
+            report = zrun.Report(True)
+            self.assertEqual(zrun.project(['-C', str(directory), 'check'], report), 0)
+            self.assertEqual(report.data['engines'][0]['program'], 'zandronum')
+            self.assertEqual(report.data['build_steps'], 0)
+            with self.assertRaises(zrun.Problem) as failure:
+                zrun.project(['which'], zrun.Report(True))
+            self.assertEqual(failure.exception.error['code'], 'MISSING_ENGINE')
+
+    def test_macos_application(self):
+        app = self.root / 'My Game.app'
+        game = app / 'Contents' / 'MacOS' / 'Custom Binary'
+        game.parent.mkdir(parents=True)
+        game.touch()
+        game.chmod(0o755)
+        info = app / 'Contents' / 'Info.plist'
+        info.write_bytes(plistlib.dumps(dict(CFBundleExecutable=game.name), fmt=plistlib.FMT_BINARY))
+        with patch.object(zrun, 'host_platform', return_value='macos'), \
+                patch.object(zrun, 'install_candidates', return_value=[self.root / 'broken.app', app]), \
+                patch('shutil.which', return_value=None):
+            self.assertEqual(zrun.discover_engine('macos'), str(game))
+            job = zrun.engine(self.root, 'solo', app.name, [])
+            self.assertEqual(job.program, str(game))
+            self.assertEqual(job.args, ['+set', 'fullscreen', '0'])
+            for content in [b'<?xml version="1.0"?><plist>', plistlib.dumps({}),
+                            plistlib.dumps(dict(CFBundleExecutable='../outside'))]:
+                info.write_bytes(content)
+                with self.assertRaises(zrun.Problem) as failure:
+                    zrun.engine(self.root, 'solo', app.name, [])
+                self.assertEqual(failure.exception.error['code'], 'INVALID_BUNDLE')
+                preview = zrun.engine(self.root, 'solo', app.name, [], preview=True)
+                self.assertEqual(preview.program_error.error['code'], 'INVALID_BUNDLE')
+            info.write_bytes(plistlib.dumps(dict(CFBundleExecutable='absent')))
+            self.assertIsNone(zrun.discover_engine('macos'))
+            with self.assertRaises(zrun.Problem) as failure:
+                zrun.engine(self.root, 'solo', app.name, [])
+            self.assertEqual(failure.exception.error['code'], 'MISSING_ENGINE')
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'native macOS app launch')
+    def test_native_macos_bundle_launch(self):
+        app = self.root / 'My Game.app'
+        game = app / 'Contents' / 'MacOS' / 'Test Engine'
+        game.parent.mkdir(parents=True)
+        game.symlink_to(sys.executable)
+        (app / 'Contents' / 'Info.plist').write_bytes(plistlib.dumps(dict(CFBundleExecutable=game.name)))
+        self.data['macos'] = dict(program=app.name)
+        self.write()
+        self.cli()
+        self.assertEqual((self.root / 'ran').read_text(), str(self.root))
 
     def test_play_without_project(self):
         self.output.touch()
@@ -247,7 +370,7 @@ class Tests(unittest.TestCase):
         self.data['configurations'][1]['args'] = ['-iwad', 'later.wad']
         self.write()
         failure = zrun.Problem(4, 'PATH_CONVERSION_FAILED', 'Conversion failed')
-        with patch.object(sys, 'platform', 'linux'), patch.object(zrun, 'wslpath', side_effect=failure):
+        with patch.object(zrun, 'host_platform', return_value='wsl'), patch.object(zrun, 'wslpath', side_effect=failure):
             args = ['-C', str(self.root)]
             self.assertEqual(zrun.project([*args, 'check', 'Local test'], zrun.Report(True)), 0)
             for target in ('Local test', '--all'):

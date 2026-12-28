@@ -1,0 +1,6 @@
+{
+  "name": "Solo",
+  "buildOutput": "mods/example.pk3",
+  "preArgs": ["-iwad", "${projectRoot}/wads/doom2.wad"],
+  "postArgs": ["+map", "MAP01"]
+}

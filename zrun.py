@@ -5,6 +5,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import os
+import plistlib
+from xml.parsers.expat import ExpatError
 from pathlib import Path, PureWindowsPath
 import re
 import shutil
@@ -112,7 +114,7 @@ def read_config(path):
     entries = {}
     for profile in profiles:
         entry = {**config, **profile}
-        for platform in ('linux', 'windows', 'macos'):
+        for platform in ('linux', 'windows', 'macos', 'wsl'):
             base = config.get(platform, {})
             local = profile.get(platform, {})
             if not isinstance(base, dict) or not isinstance(local, dict):
@@ -178,13 +180,102 @@ def wslpath(flag, path):
     return result.stdout.rstrip('\r\n')
 
 
+def host_platform():
+    if sys.platform == 'win32':
+        return 'windows'
+    if sys.platform == 'darwin':
+        return 'macos'
+    if sys.platform.startswith('linux') and (
+            os.environ.get('WSL_INTEROP') or os.environ.get('WSL_DISTRO_NAME')
+            or 'microsoft' in os.uname().release.lower()):
+        return 'wsl'
+    return 'linux'
+
+
+def bundle_program(bundle):
+    # Run the bundle executable directly so the supervisor owns the game.
+    try:
+        with (bundle / 'Contents' / 'Info.plist').open('rb') as stream:
+            info = plistlib.load(stream)
+        name = info.get('CFBundleExecutable') if isinstance(info, dict) else None
+        if (not isinstance(name, str) or not name or name in ('.', '..')
+                or '/' in name or '\\' in name or '\0' in name):
+            raise ValueError
+    except (OSError, ValueError, ExpatError, plistlib.InvalidFileException, LookupError) as exc:
+        raise Problem(4, 'INVALID_BUNDLE', f'Cannot read CFBundleExecutable in {bundle}',
+                      path=str(bundle)) from exc
+    program = bundle / 'Contents' / 'MacOS' / name
+    if not program.is_file() or not os.access(program, os.X_OK):
+        raise Problem(4, 'MISSING_ENGINE', f'Cannot execute {program}', path=str(program))
+    return program
+
+
+def install_candidates(platform):
+    if platform == 'windows':
+        for key in ('ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'LOCALAPPDATA'):
+            folder = os.environ.get(key)
+            if folder:
+                base = Path(folder)
+                if key == 'LOCALAPPDATA':
+                    base /= 'Programs'
+                yield base / 'Zandronum' / 'zandronum.exe'
+        drive = os.environ.get('SystemDrive', 'C:')
+        yield Path(drive + '/Games/Zandronum/zandronum.exe')
+        yield Path(drive + '/Zandronum/zandronum.exe')
+    elif platform == 'macos':
+        for folder in (Path.home() / 'Applications', Path('/Applications')):
+            yield folder / 'Zandronum.app'
+            yield folder / 'Zandronum' / 'Zandronum.app'
+        yield Path('/opt/homebrew/bin/zandronum')
+        yield Path('/usr/local/bin/zandronum')
+    else:
+        yield Path.home() / '.local/bin/zandronum'
+        for folder in ('/usr/local/bin', '/usr/bin', '/usr/local/games', '/usr/games', '/opt/zandronum'):
+            yield Path(folder) / 'zandronum'
+        if platform == 'wsl':
+            for folder in ('Program Files', 'Program Files (x86)', 'Games', ''):
+                yield Path('/mnt/c') / folder / 'Zandronum/zandronum.exe'
+
+
+def discover_engine(platform):
+    names = ('zandronum', 'zandronum.exe') if platform == 'wsl' else ('zandronum',)
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return str(Path(found).absolute())
+    for path in install_candidates(platform):
+        if path.suffix.lower() == '.app':
+            try:
+                path = bundle_program(path)
+            except Problem:
+                continue
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    return None
+
+
 def engine(root, name, program, args, *, preview=False):
+    platform = host_platform()
+    if program is None:
+        program = os.path.expanduser(os.environ.get('ZRUN_ENGINE') or 'zandronum')
     if not program:
         raise ValueError(f'{name} needs a program.')
+    if program == 'zandronum':
+        found = discover_engine(platform)
+        if not found and not preview:
+            raise Problem(4, 'MISSING_ENGINE', 'Cannot find Zandronum. Set program or ZRUN_ENGINE.')
+        program = found or program
+    if platform == 'macos' and Path(program).suffix.lower() == '.app':
+        bundle = root / program
+        try:
+            program = str(bundle_program(bundle))
+        except Problem as exc:
+            if not preview:
+                raise
+            return Launch(name, str(bundle), args, root, program_error=exc)
     # Override the archived video setting before the first frame.
     args = [*args, '+set', 'fullscreen', '0']
-    linux = sys.platform.startswith('linux')
-    if linux and (re.match(r'^[A-Za-z]:[\\/]', program) or program.startswith('\\\\')):
+    if platform == 'wsl' and (re.match(r'^[A-Za-z]:[\\/]', program) or program.startswith('\\\\')):
         try:
             program = wslpath('-u', program)
         except Problem as exc:
@@ -196,7 +287,7 @@ def engine(root, name, program, args, *, preview=False):
         program = project_path(program, root)
     else:
         program = shutil.which(program) or program
-    if linux and program.lower().endswith('.exe'):
+    if platform == 'wsl' and program.lower().endswith('.exe'):
         if not preview:
             args = [wslpath('-w', arg) if arg.startswith('/') else arg for arg in args]
         return Launch(name, program, args, Path(program).parent, '-zrun-' + uuid.uuid4().hex)
@@ -204,8 +295,11 @@ def engine(root, name, program, args, *, preview=False):
 
 
 def plan(root, profile, build_only, *, preview=False, engine_override=None):
-    platform = {'win32': 'windows', 'darwin': 'macos'}.get(sys.platform, 'linux')
-    profile = {**profile, **profile.get(platform, {})}
+    platform = host_platform()
+    if platform == 'wsl':
+        profile = {**profile, **profile.get('linux', {}), **profile.get('wsl', {})}
+    else:
+        profile = {**profile, **profile.get(platform, {})}
     variables = {'workspaceFolder': str(root), 'projectRoot': str(root),
                  'launcherRoot': str(LAUNCHER), 'python': sys.executable}
     output = project_path(expand(profile.get('buildOutput', 'out/build.pk3'), variables), root)
@@ -223,7 +317,9 @@ def plan(root, profile, build_only, *, preview=False, engine_override=None):
     else:
         args = [*argv(profile.get('preArgs', []), variables, 'preArgs'),
                 '-file', output, *argv(profile.get('postArgs', []), variables, 'postArgs')]
-    program = engine_override or expand(profile.get('program', ''), variables)
+    program = engine_override
+    if program is None and 'program' in profile:
+        program = expand(profile['program'], variables)
     job = engine(root, profile['name'], program, args, preview=preview)
     job.required_tools = tuple(argv(profile.get('requiredTools', []), variables, 'requiredTools'))
     return Path(output), commands, job
@@ -466,7 +562,7 @@ def play(args, report=None):
     report.data['command'] = 'play'
     parser = Parser(prog='zrun play', description='Launch existing files in load order.',
                     allow_abbrev=False)
-    parser.add_argument('--engine', default='zandronum', help='Executable path or name on PATH')
+    parser.add_argument('--engine', help='Executable path, macOS .app or name on PATH')
     parser.add_argument('--iwad', required=True, type=Path)
     parser.add_argument('--map')
     parser.add_argument('files', nargs='+', type=Path)
@@ -478,7 +574,7 @@ def play(args, report=None):
     params = ['-iwad', str(files[0]), '-file', *map(str, files[1:])]
     if opts.map:
         params.extend(['+map', opts.map])
-    job = engine(Path.cwd(), 'play', os.path.expanduser(opts.engine), params)
+    job = engine(Path.cwd(), 'play', os.path.expanduser(opts.engine) if opts.engine is not None else None, params)
     return run_engine([job], 0, report)
 
 
@@ -1338,7 +1434,7 @@ def control_instance(action, name, opts, root, path, report, folder, current):
 def project(args, report):
     parser = Parser(prog='zrun', description=__doc__, allow_abbrev=False,
         epilog='Default: build and launch. Use zrun play --help for standalone files.')
-    parser.add_argument('action', nargs='?', help='build, run, list, check (preview), doctor, play, start, status, logs, stop, restart, diagnose, console, screenshot, or a profile name')
+    parser.add_argument('action', nargs='?', help='build, run, list, which (find engine), check (preview), doctor, play, start, status, logs, stop, restart, diagnose, console, screenshot, or a profile name')
     parser.add_argument('name', nargs='?', help='Profile, instance ID or quoted console command')
     parser.add_argument('-C', '--directory', help='Directory to search (default: current directory)')
     parser.add_argument('--file', nargs='?', help='Search ancestors of this editor file first')
@@ -1359,7 +1455,7 @@ def project(args, report):
         parser.error('--delay must be between 0 and 300')
     action = opts.action
     name = opts.name
-    if action not in ('list', 'build', 'run', 'check', 'doctor', *INSTANCE_COMMANDS):
+    if action not in ('list', 'which', 'build', 'run', 'check', 'doctor', *INSTANCE_COMMANDS):
         if name:
             parser.error('Unexpected second profile name.')
         action, name = None, action
@@ -1367,7 +1463,7 @@ def project(args, report):
         if action:
             parser.error('Use one mode at a time.')
         action = 'check' if opts.check else 'build' if opts.build_only else None
-    if (name and opts.configuration) or (action == 'list' and (name or opts.configuration)):
+    if (name and opts.configuration) or (action in ('list', 'which') and (name or opts.configuration)):
         parser.error('Unexpected profile selection.')
     if opts.all and (action != 'doctor' or name or opts.configuration):
         parser.error('Use --all with doctor and no profile name.')
@@ -1393,6 +1489,14 @@ def project(args, report):
     if opts.configuration and action in INSTANCE_COMMANDS and action != 'start':
         parser.error('Use an instance ID instead of a profile.')
     report.data['command'] = action or 'build-and-run'
+    if action == 'which':
+        root = Path(opts.directory or Path.cwd()).expanduser().resolve()
+        job = engine(root, 'which', None, [])
+        if not executable(root, job.program):
+            raise Problem(4, 'MISSING_ENGINE', f'Cannot execute {job.program}', path=job.program)
+        report.data.update(program=job.program)
+        report.info(job.program)
+        return 0
     root, path = find_project(opts.file, opts.directory or Path.cwd(), managed=action in INSTANCE_COMMANDS)
     report.data.update(project=str(root), config=str(path) if path else None)
     if path is None and action in ('start', 'restart'):
@@ -1461,6 +1565,7 @@ def main():
     args = sys.argv[1:]
     split = args.index('--') if '--' in args else len(args)
     report = Report('--json' in args[:split])
+    report.data['platform'] = host_platform()
     args = [arg for arg in args[:split] if arg != '--json'] + args[split:]
     try:
         status = play(args[1:], report) if args[:1] == ['play'] else project(args, report)

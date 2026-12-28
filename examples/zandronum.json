@@ -1,7 +1,4 @@
 {
-  "program": "zandronum",
-  "linux": { "program": "/mnt/c/Games/Zandronum/zandronum.exe" },
-  "windows": { "program": "C:/Games/Zandronum/zandronum.exe" },
   "build": [["cbins", "build"]],
   "buildOutput": "dist/example-v0a.pk3",
   "preArgs": ["-iwad", "${projectRoot}/wads/doom2.wad"],
